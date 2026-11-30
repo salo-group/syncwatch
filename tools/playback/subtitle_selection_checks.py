@@ -140,9 +140,16 @@ def check(library, vlc, revision, movie, ambiguous, lookup=None):
         if lookup:
             cue(player, selected_second, 183180, True)
             assert confirm(player, c.byref(selected_second)) == 0
+        choose(player, 1, first)
+        assert confirm(player, c.byref(selected_second)) == 3
+        assert seek(player, 1, 225000) == 0
+        reverse = observe(player, 1, first, b"eng")
+        assert reverse.position == 225000
+        if lookup:
+            cue(player, reverse, -1, True)
         choose(player, 1, -1)
         assert capture(player, 1, c.byref(Selection())) == 2
-        assert confirm(player, c.byref(selected_second)) == 3
+        assert confirm(player, c.byref(reverse)) == 3
 
         choose(player, 1, first)
         audio = Path(fixtures.name) / "companion.wav"
@@ -165,9 +172,14 @@ def check(library, vlc, revision, movie, ambiguous, lookup=None):
                        ("heapLimited", "readLimited", "workLimited"))
         for track in choices(player, 2, 2):
             choose(player, 2, track)
-            result = Selection()
-            assert capture(player, 2, c.byref(result)) == 2
-            assert not result.generation
+            def refused():
+                result = Selection()
+                status = capture(player, 2, c.byref(result))
+                if status == 3:
+                    return False
+                assert status == 2 and not result.generation
+                return True
+            await_value(refused, "The duplicate-language track never reached selection")
     finally:
         close(player)
         if fixtures:

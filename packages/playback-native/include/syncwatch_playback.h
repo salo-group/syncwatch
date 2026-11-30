@@ -92,8 +92,8 @@ SW_PLAYBACK_API int sw_playback_select_track(sw_playback *, uint64_t generation,
 /* Actual engine selection; -1 means disabled/no active track. A selection
  * submission is not an acknowledgement. The loaded-input scope still applies. */
 SW_PLAYBACK_API int sw_playback_selected_track(sw_playback *, uint64_t generation, int subtitles, int32_t *id);
-/* Capture the actual selected ID when its language uniquely identifies one
- * embedded subtitle. Confirm again on the owner before publishing a result. */
+/* Capture an embedded subtitle candidate for bounded lookup verification.
+ * Production publication also requires the decoder's applied selection. */
 SW_PLAYBACK_API int sw_playback_capture_subtitle(sw_playback *, uint64_t generation, sw_subtitle_selection *);
 SW_PLAYBACK_API int sw_playback_confirm_subtitle(sw_playback *, const sw_subtitle_selection *);
 /* Read from the loaded input only while this selection and seek are current. */

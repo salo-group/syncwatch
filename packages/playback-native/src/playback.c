@@ -579,10 +579,10 @@ int sw_playback_capture_subtitle(sw_playback *p, uint64_t generation, sw_subtitl
         .position_ms = p->subtitle_position,
         .epoch = atomic_load_explicit(&p->subtitle_epoch, memory_order_relaxed),
         .track = p->api.libvlc_video_get_spu(p->player)};
-    /* VLC can report a queued selection from its getter before the input
-     * thread applies it. The selected event confirms the actual track. */
-    if (current.position_ms < 0 || current.track < 0 ||
-        current.track != atomic_load_explicit(&p->selected_subtitle, memory_order_relaxed)) return SW_UNAVAILABLE;
+    /* Require both the getter and text notification for this candidate.
+     * VLC 3 also emits selection notifications during inventory updates. */
+    if (current.position_ms < 0 || current.track < 0) return SW_UNAVAILABLE;
+    if (current.track != atomic_load_explicit(&p->selected_subtitle, memory_order_relaxed)) return SW_STALE;
     uint64_t position;
     int extent = sw_media_input_extent(p->input, &current.size, &position);
     if (extent != SW_INPUT_OK) {
@@ -667,9 +667,17 @@ int sw_playback_select_track(sw_playback *p, uint64_t generation, int subtitles,
     if (!found) return SW_INVALID;
     int64_t position = p->api.libvlc_media_player_get_time(p->player);
     int seekable = p->api.libvlc_media_player_is_seekable(p->player);
-    if (subtitles && id != atomic_load_explicit(&p->selected_subtitle, memory_order_relaxed))
-        atomic_store_explicit(&p->selected_subtitle, INT_MIN, memory_order_relaxed);
-    if (subtitles ? p->api.libvlc_video_set_spu(p->player, id) : p->api.libvlc_audio_set_track(p->player, id)) return SW_ENGINE;
+    int acknowledged = atomic_load_explicit(&p->selected_subtitle, memory_order_relaxed);
+    bool reset = subtitles && id != acknowledged;
+    if (reset)
+        acknowledged = atomic_exchange_explicit(&p->selected_subtitle, INT_MIN, memory_order_relaxed);
+    if (subtitles ? p->api.libvlc_video_set_spu(p->player, id) : p->api.libvlc_audio_set_track(p->player, id)) {
+        int pending = INT_MIN;
+        if (reset)
+            atomic_compare_exchange_strong_explicit(&p->selected_subtitle, &pending, acknowledged,
+                memory_order_relaxed, memory_order_relaxed);
+        return SW_ENGINE;
+    }
     atomic_fetch_add_explicit(&p->subtitle_epoch, 1, memory_order_relaxed);
     p->subtitle_position = seekable && position >= 0 ? position : -1;
     /* The demuxer may have discarded packets for an unselected stream while
