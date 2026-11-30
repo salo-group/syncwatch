@@ -39,9 +39,16 @@ def check(library, plugin, movie, revision):
     verify_vlc_runtime(library, revision)
     os.environ["VLC_PLUGIN_PATH"] = str(plugin.parent)
     dlls = os.add_dll_directory(str(library.parent)) if os.name == "nt" else contextlib.nullcontext()
-    with dlls, tempfile.TemporaryDirectory(prefix="sw-applied-subtitle-") as directory:
+    with dlls, tempfile.TemporaryDirectory(prefix="sw-applied-subtitle-") as directory, contextlib.ExitStack() as cleanup:
         api = ctypes.CDLL(str(library))
         extension = ctypes.CDLL(str(plugin))
+        if os.name == "nt":
+            load = extension.sw_subtitle_probe_load_runtime
+            unload = extension.sw_subtitle_probe_release_runtime
+            load.argtypes, load.restype = [], ctypes.c_int
+            unload.argtypes, unload.restype = [], None
+            cleanup.callback(unload)
+            assert load()
         state = extension.sw_subtitle_probe_state
         state.argtypes, state.restype = [], ctypes.c_uint
 
@@ -52,13 +59,15 @@ def check(library, plugin, movie, revision):
 
         assert native("get_changeset", ctypes.c_char_p)().decode("ascii") == revision
         options = [b"--ignore-config", b"--no-plugins-cache", b"--quiet", b"--no-sub-autodetect-file",
-                   b"--intf=dummy", b"--vout=vdummy", b"--aout=adummy", b"--demux=swapplied"]
+                   b"--avcodec-hw=none", b"--intf=dummy", b"--vout=vdummy", b"--aout=adummy"]
         start = native("new", POINTER, ctypes.c_int, ctypes.POINTER(ctypes.c_char_p))
         instance = start(len(options), (ctypes.c_char_p * len(options))(*options))
         assert instance
         media = player = None
         try:
-            media = native("media_new_path", POINTER, POINTER, ctypes.c_char_p)(instance, str(movie).encode())
+            # Select the probe for this input. Let the audio companion use its normal demuxer.
+            location = ("file/swapplied" + movie.as_uri()[len("file"):]).encode()
+            media = native("media_new_location", POINTER, POINTER, ctypes.c_char_p)(instance, location)
             assert media
             player = native("media_player_new_from_media", POINTER, POINTER)(media)
             assert player and native("media_player_play", ctypes.c_int, POINTER)(player) == 0

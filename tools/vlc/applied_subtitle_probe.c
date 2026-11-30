@@ -1,5 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <strings.h>
+#ifdef _WIN32
+#include <winsock2.h>
+/* Match vlc_fixups.h for the thread header used by this standalone build. */
+int poll(struct pollfd *, unsigned, int);
+#endif
 #include <vlc_common.h>
 #include <vlc_plugin.h>
 #include <vlc_demux.h>
@@ -7,6 +12,25 @@
 #include <vlc_stream.h>
 #include <stdatomic.h>
 #include <string.h>
+
+/* Reuse the native verifier's restricted loader for the specified SDK. */
+#ifdef _WIN32
+#include <vlc/libvlc.h>
+#include "owned_libraries.h"
+
+__declspec(dllexport) int sw_subtitle_probe_load_runtime(void) {
+    /* VLC can release D3D11 while its worker code still exits. Keep the
+     * system runtime mapped through the lifetime of this probe process. */
+    static HMODULE direct3d;
+    if (!direct3d)
+        direct3d = LoadLibraryExW(L"d3d11.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    return direct3d && load_owned_dependencies();
+}
+
+__declspec(dllexport) void sw_subtitle_probe_release_runtime(void) {
+    release_owned_dependencies();
+}
+#endif
 
 /* This module checks the two authored tracks in the native verifier. */
 static atomic_uint applied_state;
@@ -78,15 +102,15 @@ static int demux_frame(demux_t *demux) {
 
 static int demux_command(demux_t *demux, int query, va_list arguments) {
     demux_sys_t *owner = demux->p_sys;
-    if (query == DEMUX_SET_ES) {
+    if (query == DEMUX_SET_ES && owner->subtitles[0] && owner->subtitles[1]) {
         bool active[2] = {false, false};
-        for (unsigned i = 0; i < 2; i++) {
-            if (owner->subtitles[i])
-                es_out_Control(owner->output, ES_OUT_GET_ES_STATE, owner->subtitles[i], &active[i]);
+        int first = es_out_Control(owner->output, ES_OUT_GET_ES_STATE, owner->subtitles[0], &active[0]);
+        int second = es_out_Control(owner->output, ES_OUT_GET_ES_STATE, owner->subtitles[1], &active[1]);
+        if (first == VLC_SUCCESS && second == VLC_SUCCESS) {
+            unsigned previous = atomic_load_explicit(&applied_state, memory_order_relaxed);
+            unsigned mask = (active[0] ? 1u : 0) | (active[1] ? 2u : 0);
+            atomic_store_explicit(&applied_state, ((previous & ~3u) + 4u) | mask, memory_order_release);
         }
-        unsigned previous = atomic_load_explicit(&applied_state, memory_order_relaxed);
-        unsigned mask = (active[0] ? 1u : 0) | (active[1] ? 2u : 0);
-        atomic_store_explicit(&applied_state, ((previous & ~3u) + 4u) | mask, memory_order_release);
     }
     return demux_vaControl(owner->original, query, arguments);
 }
