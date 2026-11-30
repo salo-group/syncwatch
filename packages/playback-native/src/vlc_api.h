@@ -22,6 +22,8 @@
  X(void, libvlc_media_add_option_flag, (libvlc_media_t *, const char *, unsigned)) \
  X(void, libvlc_media_release, (libvlc_media_t *)) \
  X(int, libvlc_media_get_stats, (libvlc_media_t *, libvlc_media_stats_t *)) \
+ X(unsigned, libvlc_media_tracks_get, (libvlc_media_t *, libvlc_media_track_t ***)) \
+ X(void, libvlc_media_tracks_release, (libvlc_media_track_t **, unsigned)) \
  X(libvlc_media_player_t *, libvlc_media_player_new, (libvlc_instance_t *)) \
  X(void, libvlc_media_player_release, (libvlc_media_player_t *)) \
  X(void, libvlc_media_player_set_media, (libvlc_media_player_t *, libvlc_media_t *)) \

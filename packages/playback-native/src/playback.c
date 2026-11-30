@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "vlc_api.h"
 #include "../include/syncwatch_playback.h"
+#include "subtitle_language.h"
 #include <stdatomic.h>
 #include <time.h>
 #include <limits.h>
@@ -15,6 +16,8 @@
 
 static const char *const video_outputs[] = {"dummy", "macosx", "direct3d11", "xcb_x11"};
 static const char *const audio_outputs[] = {"adummy", "auhal", "mmdevice", "pulse"};
+static atomic_uint_fast64_t subtitle_owners;
+enum { SW_MAX_TRACKS = 256 };
 
 struct sw_runtime {
     sw_vlc_api api;
@@ -36,11 +39,13 @@ struct sw_playback {
     libvlc_event_manager_t *events;
     unsigned attached;
     uint64_t generation;
+    uint64_t subtitle_owner;
     int loaded;
     int failed;
     int played_video;
     int output;
     atomic_int selected_audio;
+    atomic_uint_fast64_t subtitle_epoch;
     atomic_uint_fast64_t sequence;
 };
 static const libvlc_event_type_t event_types[] = {
@@ -58,9 +63,14 @@ static void changed(const libvlc_event_t *event, void *opaque) {
     if (event->type == libvlc_MediaPlayerESSelected &&
         event->u.media_player_es_changed.i_type == libvlc_track_audio)
         atomic_store_explicit(&owner->selected_audio, event->u.media_player_es_changed.i_id, memory_order_relaxed);
+    if ((event->type == libvlc_MediaPlayerESAdded || event->type == libvlc_MediaPlayerESDeleted ||
+        event->type == libvlc_MediaPlayerESSelected) &&
+        event->u.media_player_es_changed.i_type == libvlc_track_text)
+        atomic_fetch_add_explicit(&owner->subtitle_epoch, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&owner->sequence, 1, memory_order_relaxed);
 }
 static void release_input(sw_playback *p) {
+    atomic_fetch_add_explicit(&p->subtitle_epoch, 1, memory_order_relaxed);
     /* Stop joins VLC's input before its borrowed descriptor is released. */
     p->api.libvlc_media_player_stop(p->player);
     p->api.libvlc_media_player_set_media(p->player, NULL);
@@ -144,6 +154,8 @@ int sw_playback_open_runtime(sw_runtime *runtime, void *surface, uint32_t drawab
     sw_playback *p = calloc(1, sizeof(*p));
     if (!p) return SW_ENGINE;
     atomic_init(&p->sequence, 0);
+    atomic_init(&p->subtitle_epoch, 0);
+    p->subtitle_owner = atomic_fetch_add_explicit(&subtitle_owners, 1, memory_order_relaxed) + 1;
     atomic_init(&p->selected_audio, INT_MIN);
     atomic_fetch_add_explicit(&runtime->references, 1, memory_order_relaxed);
     p->runtime = runtime; p->api = runtime->api; p->output = runtime->output;
@@ -428,6 +440,7 @@ int sw_playback_seek(sw_playback *p, uint64_t generation, int64_t target) {
     int64_t duration = p->api.libvlc_media_player_get_length(p->player);
     if (target < 0 || duration < 0 || target > duration || target > INT64_C(604800000)) return SW_INVALID;
     if (!p->api.libvlc_media_player_is_seekable(p->player)) return SW_UNAVAILABLE;
+    atomic_fetch_add_explicit(&p->subtitle_epoch, 1, memory_order_relaxed);
     int prepare = p->played_video ? p->output == SW_OUTPUT_APPKIT : target > 0;
     if (p->output != SW_OUTPUT_HEADLESS && prepare && target < duration && duration > SW_PREVIEW_MEDIA_SPAN_MS &&
         p->api.libvlc_media_player_get_state(p->player) == libvlc_Paused &&
@@ -457,7 +470,7 @@ static libvlc_track_description_t *tracks(sw_playback *p, int subtitles) {
 }
 int sw_playback_tracks(sw_playback *p, uint64_t generation, int subtitles, int32_t *ids, size_t capacity, size_t *count) {
     int code = check(p, generation); if (code) return code;
-    if (!count || (capacity && !ids) || capacity > 256 || (subtitles != 0 && subtitles != 1)) return SW_INVALID;
+    if (!count || (capacity && !ids) || capacity > SW_MAX_TRACKS || (subtitles != 0 && subtitles != 1)) return SW_INVALID;
     libvlc_track_description_t *head = tracks(p, subtitles); size_t total = 0;
     for (libvlc_track_description_t *t = head; t; t = t->p_next) {
         if (total < capacity) ids[total] = t->i_id;
@@ -486,6 +499,93 @@ int sw_playback_selected_track(sw_playback *p, uint64_t generation, int subtitle
     *id = subtitles ? p->api.libvlc_video_get_spu(p->player) : p->api.libvlc_audio_get_track(p->player);
     return SW_OK;
 }
+static bool subtitle_identity(libvlc_media_track_t **inventory, unsigned count, sw_subtitle_selection *selection) {
+    unsigned selected = 0, matching = 0;
+    for (unsigned i = 0; i < count; i++) {
+        const libvlc_media_track_t *track = inventory[i];
+        if (track->i_type != libvlc_track_text)
+            continue;
+        selection->subtitle_count++;
+        if (track->i_id == selection->track) {
+            if (!sw_subtitle_language(track->psz_language, selection->language))
+                return false;
+            selected++;
+        }
+    }
+    if (selected != 1)
+        return false;
+    for (unsigned i = 0; i < count; i++) {
+        const libvlc_media_track_t *track = inventory[i];
+        if (track->i_type != libvlc_track_text)
+            continue;
+        char language[SW_SUBTITLE_LANGUAGE_CAPACITY];
+        if (!sw_subtitle_language(track->psz_language, language))
+            return false;
+        if (!strcmp(language, selection->language))
+            matching++;
+    }
+    return matching == 1;
+}
+static bool live_subtitle_inventory(sw_playback *p, libvlc_media_track_t **inventory, unsigned count,
+                                    unsigned expected) {
+    libvlc_track_description_t *choices = p->api.libvlc_video_get_spu_description(p->player);
+    bool matched[SW_MAX_TRACKS] = {false};
+    unsigned visible = 0;
+    bool complete = true;
+    for (const libvlc_track_description_t *choice = choices; choice; choice = choice->p_next) {
+        if (choice->i_id < 0)
+            continue;
+        unsigned i = 0;
+        for (; i < count; i++) {
+            if (inventory[i]->i_type == libvlc_track_text && inventory[i]->i_id == choice->i_id)
+                break;
+        }
+        if (i == count || matched[i]) {
+            complete = false;
+            break;
+        }
+        matched[i] = true;
+        visible++;
+    }
+    p->api.libvlc_track_description_list_release(choices);
+    return complete && visible == expected;
+}
+int sw_playback_capture_subtitle(sw_playback *p, uint64_t generation, sw_subtitle_selection *result) {
+    if (!result) return SW_INVALID;
+    memset(result, 0, sizeof(*result));
+    int code = check(p, generation); if (code) return code;
+    if (p->external) return SW_UNAVAILABLE;
+    sw_subtitle_selection current = {.owner = p->subtitle_owner, .generation = generation,
+        .epoch = atomic_load_explicit(&p->subtitle_epoch, memory_order_relaxed),
+        .track = p->api.libvlc_video_get_spu(p->player)};
+    if (current.track < 0) return SW_UNAVAILABLE;
+    uint64_t position;
+    if (sw_media_input_extent(p->input, &current.size, &position) != SW_INPUT_OK) return SW_UNAVAILABLE;
+    libvlc_media_t *media = p->api.libvlc_media_player_get_media(p->player);
+    if (!media) return SW_UNAVAILABLE;
+    libvlc_media_track_t **inventory = NULL;
+    unsigned count = p->api.libvlc_media_tracks_get(media, &inventory);
+    bool found = count && count <= SW_MAX_TRACKS && subtitle_identity(inventory, count, &current) &&
+                 live_subtitle_inventory(p, inventory, count, current.subtitle_count);
+    p->api.libvlc_media_tracks_release(inventory, count);
+    p->api.libvlc_media_release(media);
+    if (!found) return SW_UNAVAILABLE;
+    if (current.track != p->api.libvlc_video_get_spu(p->player) ||
+        current.epoch != atomic_load_explicit(&p->subtitle_epoch, memory_order_relaxed)) return SW_STALE;
+    *result = current;
+    return SW_OK;
+}
+int sw_playback_confirm_subtitle(sw_playback *p, const sw_subtitle_selection *selection) {
+    if (!p || !selection) return SW_INVALID;
+    if (selection->owner != p->subtitle_owner || selection->generation != p->generation ||
+        selection->epoch != atomic_load_explicit(&p->subtitle_epoch, memory_order_relaxed)) return SW_STALE;
+    sw_subtitle_selection current;
+    int code = sw_playback_capture_subtitle(p, selection->generation, &current);
+    if (code != SW_OK) return code;
+    return current.epoch == selection->epoch && current.track == selection->track && current.size == selection->size &&
+        current.subtitle_count == selection->subtitle_count &&
+        !memcmp(current.language, selection->language, sizeof(current.language)) ? SW_OK : SW_STALE;
+}
 int sw_playback_attach_track(sw_playback *p, uint64_t generation, int subtitles, const char *path) {
     int code = check(p, generation); if (code) return code;
     if (!path || !*path || (subtitles != 0 && subtitles != 1)) return SW_INVALID;
@@ -508,6 +608,7 @@ int sw_playback_attach_track(sw_playback *p, uint64_t generation, int subtitles,
     }
     entry->next = p->external;
     p->external = entry;
+    atomic_fetch_add_explicit(&p->subtitle_epoch, 1, memory_order_relaxed);
     if (!valid_input(p)) return SW_UNAVAILABLE;
     return SW_OK;
 }
@@ -521,6 +622,7 @@ int sw_playback_select_track(sw_playback *p, uint64_t generation, int subtitles,
     int64_t position = p->api.libvlc_media_player_get_time(p->player);
     int seekable = p->api.libvlc_media_player_is_seekable(p->player);
     if (subtitles ? p->api.libvlc_video_set_spu(p->player, id) : p->api.libvlc_audio_set_track(p->player, id)) return SW_ENGINE;
+    atomic_fetch_add_explicit(&p->subtitle_epoch, 1, memory_order_relaxed);
     /* The demuxer may have discarded packets for an unselected stream while
      * prebuffering. Refill from the actual local clock without changing pause
      * state or emitting a shared seek intent. Selection alone is not output. */

@@ -37,6 +37,19 @@ typedef struct sw_observation {
     int32_t muted;
 } sw_observation;
 
+enum { SW_SUBTITLE_LANGUAGE_CAPACITY = 32 };
+/* Local identity for one optional embedded subtitle lookup. Keep this on the
+ * originating playback owner. The lookup needs only size, language and count. */
+typedef struct sw_subtitle_selection {
+    uint64_t owner;
+    uint64_t generation;
+    uint64_t epoch;
+    uint64_t size;
+    int32_t track;
+    uint32_t subtitle_count;
+    char language[SW_SUBTITLE_LANGUAGE_CAPACITY];
+} sw_subtitle_selection;
+
 /* An application runtime owns the verified engine/plugin bank independently of
  * individual media players. Serialize open/close on its owner; each player
  * retains it until native close. Releasing a media owner never unloads a bank
@@ -78,6 +91,10 @@ SW_PLAYBACK_API int sw_playback_select_track(sw_playback *, uint64_t generation,
 /* Actual engine selection; -1 means disabled/no active track. A selection
  * submission is not an acknowledgement. The loaded-input scope still applies. */
 SW_PLAYBACK_API int sw_playback_selected_track(sw_playback *, uint64_t generation, int subtitles, int32_t *id);
+/* Capture the actual selected ID when its language uniquely identifies one
+ * embedded subtitle. Confirm again on the owner before publishing a result. */
+SW_PLAYBACK_API int sw_playback_capture_subtitle(sw_playback *, uint64_t generation, sw_subtitle_selection *);
+SW_PLAYBACK_API int sw_playback_confirm_subtitle(sw_playback *, const sw_subtitle_selection *);
 /* Attach a local external stream to the current input. The native owner pins
  * its descriptor until stop/replacement/close. Submitted is not selected:
  * callers must await actual track enumeration and selected-ID acknowledgement.

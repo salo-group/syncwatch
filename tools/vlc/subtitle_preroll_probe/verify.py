@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 
 
 HERE = Path(__file__).resolve().parent
@@ -81,6 +82,40 @@ class NativeBuild:
         return subprocess.check_output([str(executable), *map(str, arguments)], cwd=self.directory,
                                        env=self.env, stdin=subprocess.DEVNULL, text=True, timeout=10).strip()
 
+    def lookup(self, size, language, count, read):
+        executable = self.directory / ("subtitle-probe.exe" if self.windows else "subtitle-probe")
+        arguments = [str(executable), "--selection-pipe", language, str(count), "200000", str(size)]
+        with subprocess.Popen(arguments, cwd=self.directory, env=self.env,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+            timer = threading.Timer(10, process.kill)
+            timer.start()
+            supplied = 0
+            try:
+                while True:
+                    line = process.stdout.readline(512)
+                    if not line.endswith(b"\n"):
+                        raise ValueError("The subtitle probe stopped before completing the lookup")
+                    if not line.startswith(b"read "):
+                        outcome = json.loads(line)
+                        if process.wait(timeout=10) or outcome["sourceBytes"] != supplied:
+                            raise ValueError("The subtitle probe did not account for the supplied bytes")
+                        return outcome
+                    offset, capacity = map(int, line[5:].split())
+                    if not 0 <= offset <= size or not 0 < capacity <= min(4096, 512 * 1024 - supplied):
+                        raise ValueError("The subtitle probe requested bytes outside its scope")
+                    data = read(offset, capacity)
+                    if len(data) > min(size - offset, capacity):
+                        raise ValueError("The native reader returned bytes outside its scope")
+                    supplied += len(data)
+                    process.stdin.write(len(data).to_bytes(4, "little") + data)
+                    process.stdin.flush()
+            finally:
+                timer.cancel()
+                timer.join()
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=10)
+
     def compile(self, source, *arguments):
         self.run([self.compiler, "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror",
                   HERE.as_posix() + "/" + source, *arguments])
@@ -123,6 +158,7 @@ class NativeBuild:
                 platform_libraries += ["-Wl,--wrap=_" + symbol, "-Wl,--wrap=__imp__" + symbol]
             platform_libraries.append("-lbcrypt")
         self.compile("probe.c", "-I../ffmpeg", "-I.", "-I" + (MEDIA_INPUT / "include").as_posix(),
+                     "-I" + (MEDIA_INPUT / "src").as_posix(),
                      (MEDIA_INPUT / "src/media_input.c").as_posix(), *ARCHIVES, "libz.a", "libswsubtitle.a",
                      "-lm", *platform_libraries, "-o", "subtitle-probe")
 
@@ -157,7 +193,7 @@ def observe(build, path, track, position, limit, expected_start, expected_bytes,
     return result
 
 
-def verify(sources, indexed_fixture, jobs):
+def verify(sources, indexed_fixture, jobs, selection=None):
     profile = profile_data()
     with tempfile.TemporaryDirectory(prefix="sw-subtitle-") as temporary:
         scope = Path(temporary)
@@ -182,6 +218,13 @@ def verify(sources, indexed_fixture, jobs):
             "compressed": observe(build, compressed, 0, 1000, HEAP_LIMIT, 0, 84),
             "missingCues": observe(build, missing_cues, 0, 200000, HEAP_LIMIT, -1, 0, read_limited=True),
         }
+        if selection:
+            sys.path.insert(0, str(ROOT / "tools/playback"))
+            from subtitle_selection_checks import check
+            playback, vlc, ambiguous = map(lambda path: Path(path).resolve(), selection)
+            observations["liveSelection"] = check(
+                playback, vlc, profile["sources"]["vlc"]["revision"], indexed_fixture, ambiguous,
+                build.lookup)
         for name, specification in originals.items():
             read_snapshot(scope / name, specification)
         return {"target": build.context.target,
@@ -194,8 +237,11 @@ def main():
     parser.add_argument("sources", type=Path, help="Verified ffmpeg.tar and zlib.tar from the native source profile")
     parser.add_argument("indexed_fixture", type=Path, help="Authored overlap and independent-track Matroska fixture")
     parser.add_argument("--jobs", type=int, choices=range(1, 5), default=2)
+    parser.add_argument("--selection", nargs=3, metavar=("PLAYBACK", "VLC", "AMBIGUOUS_MKV"),
+                        help="Bind the parser to the native selection from the two-language fixture")
     options = parser.parse_args()
-    print(json.dumps(verify(options.sources.resolve(), options.indexed_fixture.resolve(), options.jobs),
+    print(json.dumps(verify(options.sources.resolve(), options.indexed_fixture.resolve(), options.jobs,
+                            options.selection),
                      indent=2, sort_keys=True))
 
 

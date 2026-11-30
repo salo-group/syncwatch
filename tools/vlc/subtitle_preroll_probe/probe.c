@@ -4,14 +4,20 @@
 
 #include "memory.h"
 #include "syncwatch_media_input.h"
+#include "subtitle_language.h"
 
 #include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 #include <libavformat/avformat.h>
+#include <libavutil/dict.h>
 #include <libavutil/error.h>
 #include <libavutil/mathematics.h>
 #include <libavutil/mem.h>
@@ -28,6 +34,7 @@ typedef struct {
     size_t bytes;
     unsigned packets;
     unsigned expired_cues;
+    bool from_owner;
     bool read_limit;
     bool failed;
 } fixture_reader;
@@ -35,6 +42,20 @@ typedef struct {
 static int expired(void *opaque) {
     const fixture_reader *reader = opaque;
     return av_gettime_relative() >= reader->deadline;
+}
+
+static bool read_owner(int64_t offset, uint8_t *buffer, size_t capacity, size_t *count) {
+    if (printf("read %" PRId64 " %zu\n", offset, capacity) < 0 || fflush(stdout))
+        return false;
+    uint8_t header[4];
+    if (fread(header, 1, sizeof(header), stdin) != sizeof(header))
+        return false;
+    uint32_t length = (uint32_t)header[0] | (uint32_t)header[1] << 8 |
+                      (uint32_t)header[2] << 16 | (uint32_t)header[3] << 24;
+    if (length > capacity || fread(buffer, 1, length, stdin) != length)
+        return false;
+    *count = length;
+    return true;
 }
 
 static int read_fixture(void *opaque, uint8_t *buffer, int size) {
@@ -54,7 +75,9 @@ static int read_fixture(void *opaque, uint8_t *buffer, int size) {
     if (wanted > IO_BUFFER_SIZE)
         wanted = IO_BUFFER_SIZE;
     size_t used;
-    if (sw_media_input_read_at(reader->input, (uint64_t)reader->position, buffer, wanted, &used) != SW_INPUT_OK) {
+    bool read = reader->from_owner ? read_owner(reader->position, buffer, wanted, &used) :
+        sw_media_input_read_at(reader->input, (uint64_t)reader->position, buffer, wanted, &used) == SW_INPUT_OK;
+    if (!read) {
         reader->failed = true;
         return AVERROR(EIO);
     }
@@ -147,26 +170,64 @@ static bool number(const char *text, unsigned long long max, unsigned long long 
     return text[0] >= '0' && text[0] <= '9' && !*end && !errno && *value <= max;
 }
 
+static int selected_stream(AVFormatContext *format, unsigned expected_count, const char *language) {
+    unsigned count = 0, matches = 0;
+    int selected = -1;
+    for (unsigned i = 0; i < format->nb_streams; i++) {
+        const AVStream *stream = format->streams[i];
+        if (stream->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE)
+            continue;
+        count++;
+        const AVDictionaryEntry *entry = av_dict_get(stream->metadata, "language", NULL, 0);
+        char tag[SW_SUBTITLE_LANGUAGE_CAPACITY];
+        if (!sw_subtitle_language(entry ? entry->value : NULL, tag))
+            return -1;
+        if (!strcmp(language, tag)) {
+            matches++;
+            if (stream->codecpar->codec_id == AV_CODEC_ID_ASS)
+                selected = (int)i;
+        }
+    }
+    return count == expected_count && matches == 1 ? selected : -1;
+}
+
 int main(int argc, char **argv) {
-    unsigned long long ordinal, target_ms, limit = SW_SUBTITLE_HEAP_LIMIT;
-    if ((argc != 4 && argc != 5) || !number(argv[2], 65535, &ordinal) ||
-        !number(argv[3], INT32_MAX, &target_ms) ||
-        (argc == 5 && !number(argv[4], SW_SUBTITLE_HEAP_LIMIT, &limit)) ||
-        !sw_subtitle_memory_begin((size_t)limit))
+    unsigned long long ordinal = 0, target_ms, track_count = 0, owner_size = 0, limit = SW_SUBTITLE_HEAP_LIMIT;
+    char language[SW_SUBTITLE_LANGUAGE_CAPACITY];
+    bool bound = argc == 6 && !strcmp(argv[1], "--selection-pipe");
+    if (bound) {
+        if (!sw_subtitle_language(argv[2], language) || !number(argv[3], 256, &track_count) ||
+            !track_count || !number(argv[4], INT32_MAX, &target_ms) ||
+            !number(argv[5], INT64_MAX, &owner_size) || !owner_size)
+            return 2;
+#ifdef _WIN32
+        if (_setmode(_fileno(stdin), _O_BINARY) < 0 || _setmode(_fileno(stdout), _O_BINARY) < 0)
+            return 2;
+#endif
+    } else if ((argc != 4 && argc != 5) || !number(argv[2], 65535, &ordinal) ||
+               !number(argv[3], INT32_MAX, &target_ms) ||
+               (argc == 5 && !number(argv[4], SW_SUBTITLE_HEAP_LIMIT, &limit))) {
         return 2;
-    fixture_reader reader = {.deadline = av_gettime_relative() + TIME_LIMIT_US};
+    }
+    if (!sw_subtitle_memory_begin((size_t)limit))
+        return 2;
+    fixture_reader reader = {.deadline = av_gettime_relative() + TIME_LIMIT_US, .from_owner = bound};
     AVFormatContext *format = NULL;
     AVIOContext *io = NULL;
     AVPacket *packet = NULL;
     int64_t active = -1;
     int caption_bytes = 0;
-    bool parsed = false, stable = false, have_extent = false;
+    bool parsed = false, stable = false, have_extent = false, matched = false;
     uint64_t size, initial_position;
-    if (sw_media_input_open(argv[1], &reader.input) != SW_INPUT_OK ||
-        sw_media_input_extent(reader.input, &size, &initial_position) != SW_INPUT_OK ||
-        !size || size > INT64_MAX)
-        goto cleanup;
-    have_extent = true;
+    if (bound) {
+        size = (uint64_t)owner_size;
+    } else {
+        if (sw_media_input_open(argv[1], &reader.input) != SW_INPUT_OK ||
+            sw_media_input_extent(reader.input, &size, &initial_position) != SW_INPUT_OK ||
+            !size || size > INT64_MAX)
+            goto cleanup;
+        have_extent = true;
+    }
     reader.size = (int64_t)size;
     format = avformat_alloc_context();
     if (!format)
@@ -192,9 +253,12 @@ int main(int argc, char **argv) {
         AVCodecParameters *codec = format->streams[i]->codecpar;
         if (video < 0 && codec->codec_type == AVMEDIA_TYPE_VIDEO)
             video = (int)i;
-        if (codec->codec_id == AV_CODEC_ID_ASS && count++ == ordinal)
+        if (!bound && codec->codec_id == AV_CODEC_ID_ASS && count++ == ordinal)
             track = (int)i;
     }
+    if (bound)
+        track = selected_stream(format, (unsigned)track_count, language);
+    matched = track >= 0;
     parsed = true;
     if (video < 0 || track < 0)
         goto cleanup;
@@ -209,7 +273,9 @@ cleanup:
         av_freep(&io->buffer);
         avio_context_free(&io);
     }
-    if (have_extent) {
+    if (bound) {
+        stable = !reader.failed;
+    } else if (have_extent) {
         uint64_t current_size, current_position;
         stable = sw_media_input_extent(reader.input, &current_size, &current_position) == SW_INPUT_OK &&
                  current_size == size && current_position == initial_position;
@@ -227,10 +293,12 @@ cleanup:
     }
     printf("{\"activeStartMs\":%" PRId64 ",\"captionBytes\":%d,\"sourceBytes\":%zu,"
            "\"peakHeapBytes\":%zu,\"heapLimited\":%s,\"readLimited\":%s,\"workLimited\":%s,"
-           "\"pinnedInputStable\":%s,\"packets\":%u,\"expiredSelectedCues\":%u}\n",
+           "\"pinnedInputStable\":%s,\"packets\":%u,\"expiredSelectedCues\":%u,\"selectedTrackMatched\":%s,"
+           "\"sourceViaOwner\":%s}\n",
            active, caption_bytes, reader.bytes, memory.peak_bytes,
            memory.refused ? "true" : "false", reader.read_limit ? "true" : "false",
-           work_limit ? "true" : "false", stable ? "true" : "false", reader.packets, reader.expired_cues);
+           work_limit ? "true" : "false", stable ? "true" : "false", reader.packets, reader.expired_cues,
+           matched ? "true" : "false", bound ? "true" : "false");
     bool limited = reader.read_limit || work_limit || memory.refused;
     return stable && (limited || (parsed && !reader.failed)) ? 0 : 1;
 }
