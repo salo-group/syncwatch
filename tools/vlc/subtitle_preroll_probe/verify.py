@@ -228,7 +228,7 @@ def verify_vlc_runtime(library, revision):
         raise ValueError("The exact pinned VLC runtime payload is required")
 
 
-def verify(sources, indexed_fixture, jobs, selection=None):
+def verify(sources, indexed_fixture, jobs, selection=None, render=None):
     profile = profile_data()
     with tempfile.TemporaryDirectory(prefix="sw-subtitle-") as temporary:
         scope = Path(temporary)
@@ -261,6 +261,10 @@ def verify(sources, indexed_fixture, jobs, selection=None):
             verify_vlc_runtime(vlc, revision)
             observations["liveSelection"] = check(
                 playback, vlc, revision, indexed_fixture, ambiguous, build.lookup)
+            if render:
+                from applied_subtitle_render import check as check_render
+                plugin, marked = map(lambda path: Path(path).resolve(), render)
+                observations["renderedSelection"] = check_render(playback, vlc, plugin, marked, revision, build.lookup)
         for name, specification in originals.items():
             read_snapshot(scope / name, specification)
         return {"target": build.context.target,
@@ -275,9 +279,13 @@ def main():
     parser.add_argument("--jobs", type=int, choices=range(1, 5), default=2)
     parser.add_argument("--selection", nargs=3, metavar=("PLAYBACK", "VLC", "AMBIGUOUS_MKV"),
                         help="Use a verified native playback library and VLC runtime with the two-language fixture")
+    parser.add_argument("--render", nargs=2, metavar=("PROBE_MODULE", "MARKED_MKV"),
+                        help="Render recovered packets in the two-track fixture with marked seek frames")
     options = parser.parse_args()
+    if options.render and not options.selection:
+        parser.error("--render requires --selection")
     print(json.dumps(verify(options.sources.resolve(), options.indexed_fixture.resolve(), options.jobs,
-                            options.selection),
+                            options.selection, options.render),
                      indent=2, sort_keys=True))
 
 

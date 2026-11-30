@@ -6,12 +6,14 @@
 int poll(struct pollfd *, unsigned, int);
 #endif
 #include <vlc_common.h>
+#include <vlc_block.h>
 #include <vlc_plugin.h>
 #include <vlc_demux.h>
 #include <vlc_es_out.h>
 #include <vlc_stream.h>
 #include <stdatomic.h>
 #include <string.h>
+#include "subtitle_preroll_probe/memory.h"
 
 /* Reuse the native verifier's restricted loader for the specified SDK. */
 #ifdef _WIN32
@@ -34,14 +36,86 @@ __declspec(dllexport) void sw_subtitle_probe_release_runtime(void) {
 
 /* This module checks the two authored tracks in the native verifier. */
 static atomic_uint applied_state;
+static atomic_bool render_next_input;
+static vlc_mutex_t packet_lock = VLC_STATIC_MUTEX;
+static bool rendering;
+static uint64_t seek_epoch;
+static struct {
+    block_t *block;
+    unsigned selection;
+    uint64_t epoch;
+    vlc_tick_t target;
+    bool armed;
+} pending;
 
 #ifdef _WIN32
-__declspec(dllexport)
+#define PROBE_EXPORT __declspec(dllexport)
 #else
-__attribute__((visibility("default")))
+#define PROBE_EXPORT __attribute__((visibility("default")))
 #endif
-unsigned sw_subtitle_probe_state(void) {
+PROBE_EXPORT unsigned sw_subtitle_probe_state(void) {
     return atomic_load_explicit(&applied_state, memory_order_acquire);
+}
+
+PROBE_EXPORT void sw_subtitle_probe_enable_render(void) {
+    atomic_store_explicit(&render_next_input, true, memory_order_release);
+}
+
+PROBE_EXPORT uint64_t sw_subtitle_probe_seek_epoch(void) {
+    vlc_mutex_lock(&packet_lock);
+    uint64_t epoch = seek_epoch;
+    vlc_mutex_unlock(&packet_lock);
+    return epoch;
+}
+
+PROBE_EXPORT bool sw_subtitle_probe_offer(unsigned selection, uint64_t epoch, int64_t target,
+                                        int64_t start, int64_t end, const void *bytes, size_t size) {
+    unsigned mask = selection & 3u;
+    if ((mask != 1 && mask != 2) || start < 0 || start > target || target >= end ||
+        end >= INT64_MAX / (CLOCK_FREQ / 1000) || !bytes || !size || size > SW_SUBTITLE_HEAP_LIMIT)
+        return false;
+    vlc_mutex_lock(&packet_lock);
+    block_t *block = NULL;
+    if (rendering && !pending.block && seek_epoch == epoch && sw_subtitle_probe_state() == selection) {
+        block = block_Alloc(size);
+        if (block) {
+            memcpy(block->p_buffer, bytes, size);
+            block->i_pts = block->i_dts = VLC_TICK_0 + VLC_TICK_FROM_MS(start);
+            block->i_length = VLC_TICK_FROM_MS(end - start);
+            block->i_flags = BLOCK_FLAG_TYPE_I;
+            pending.block = block;
+            pending.selection = selection;
+            pending.epoch = epoch;
+            pending.target = VLC_TICK_FROM_MS(target);
+            pending.armed = false;
+        }
+    }
+    vlc_mutex_unlock(&packet_lock);
+    return block != NULL;
+}
+
+/* Called with packet_lock held. */
+static void discard_packet(void) {
+    if (pending.block) block_Release(pending.block);
+    pending.block = NULL;
+}
+
+static void begin_seek(void) {
+    vlc_mutex_lock(&packet_lock);
+    seek_epoch++;
+    if (pending.armed) discard_packet();
+    vlc_mutex_unlock(&packet_lock);
+}
+
+static void finish_seek(vlc_tick_t target, int status) {
+    vlc_mutex_lock(&packet_lock);
+    if (pending.block && pending.epoch != seek_epoch) {
+        if (status != VLC_SUCCESS || pending.target != target)
+            discard_packet();
+        else
+            pending.armed = true;
+    }
+    vlc_mutex_unlock(&packet_lock);
 }
 
 struct demux_sys_t {
@@ -49,6 +123,8 @@ struct demux_sys_t {
     es_out_t *output;
     demux_t *original;
     es_out_id_t *subtitles[2];
+    es_out_id_t *video;
+    bool recover;
 };
 
 static demux_sys_t *state(es_out_t *out) {
@@ -58,6 +134,7 @@ static demux_sys_t *state(es_out_t *out) {
 static es_out_id_t *add_stream(es_out_t *out, const es_format_t *format) {
     demux_sys_t *owner = state(out);
     es_out_id_t *id = es_out_Add(owner->output, format);
+    if (id && format->i_cat == VIDEO_ES && !owner->video) owner->video = id;
     if (id && format->i_cat == SPU_ES && format->psz_language) {
         if (!strcmp(format->psz_language, "eng")) owner->subtitles[0] = id;
         if (!strcmp(format->psz_language, "rus")) owner->subtitles[1] = id;
@@ -65,14 +142,46 @@ static es_out_id_t *add_stream(es_out_t *out, const es_format_t *format) {
     return id;
 }
 
+static void send_packet(demux_sys_t *owner, vlc_tick_t picture_time) {
+    vlc_mutex_lock(&packet_lock);
+    block_t *block = NULL;
+    unsigned selection = 0;
+    if (pending.block && pending.armed && picture_time >= VLC_TICK_0 + pending.target) {
+        block = pending.block;
+        selection = pending.selection;
+        pending.block = NULL;
+    }
+    vlc_mutex_unlock(&packet_lock);
+    if (!block) return;
+
+    es_out_id_t *track = owner->subtitles[(selection & 3u) == 2];
+    bool selected = false;
+    if (picture_time < block->i_pts + block->i_length && track && sw_subtitle_probe_state() == selection &&
+        es_out_Control(owner->output, ES_OUT_GET_ES_STATE, track, &selected) == VLC_SUCCESS && selected)
+        es_out_Send(owner->output, track, block);
+    else
+        block_Release(block);
+}
+
 static int send_block(es_out_t *out, es_out_id_t *id, block_t *block) {
-    return es_out_Send(state(out)->output, id, block);
+    demux_sys_t *owner = state(out);
+    if (owner->recover) {
+        /* Isolate the offered cue from the fixture's ordinary ASS packets. */
+        if (id == owner->subtitles[0] || id == owner->subtitles[1]) {
+            block_Release(block);
+            return VLC_SUCCESS;
+        }
+        if (id == owner->video && block->i_pts > VLC_TICK_INVALID)
+            send_packet(owner, block->i_pts);
+    }
+    return es_out_Send(owner->output, id, block);
 }
 
 static void remove_stream(es_out_t *out, es_out_id_t *id) {
     demux_sys_t *owner = state(out);
     for (unsigned i = 0; i < 2; i++)
         if (owner->subtitles[i] == id) owner->subtitles[i] = NULL;
+    if (owner->video == id) owner->video = NULL;
     es_out_Del(owner->output, id);
 }
 
@@ -102,6 +211,20 @@ static int demux_frame(demux_t *demux) {
 
 static int demux_command(demux_t *demux, int query, va_list arguments) {
     demux_sys_t *owner = demux->p_sys;
+    if (owner->recover && query == DEMUX_SET_TIME) {
+        va_list copy;
+        va_copy(copy, arguments);
+        vlc_tick_t position = va_arg(copy, vlc_tick_t);
+        va_end(copy);
+        begin_seek();
+        int status = demux_vaControl(owner->original, query, arguments);
+        finish_seek(position, status);
+        return status;
+    }
+    if (owner->recover && query == DEMUX_SET_POSITION) {
+        begin_seek();
+        finish_seek(0, VLC_EGENERIC);
+    }
     if (query == DEMUX_SET_ES && owner->subtitles[0] && owner->subtitles[1]) {
         bool active[2] = {false, false};
         int first = es_out_Control(owner->output, ES_OUT_GET_ES_STATE, owner->subtitles[0], &active[0]);
@@ -125,6 +248,7 @@ static int open_probe(vlc_object_t *object) {
         return VLC_ENOMEM;
     }
     owner->output = demux->out;
+    owner->recover = atomic_exchange_explicit(&render_next_input, false, memory_order_acq_rel);
     owner->forwarding = (es_out_t){
         .pf_add = add_stream, .pf_send = send_block, .pf_del = remove_stream, .pf_control = control_stream,
         .p_sys = (es_out_sys_t *)owner,
@@ -142,11 +266,23 @@ static int open_probe(vlc_object_t *object) {
     demux->p_sys = owner;
     demux->pf_demux = demux_frame;
     demux->pf_control = demux_command;
+    if (owner->recover) {
+        vlc_mutex_lock(&packet_lock);
+        seek_epoch++;
+        rendering = true;
+        vlc_mutex_unlock(&packet_lock);
+    }
     return VLC_SUCCESS;
 }
 
 static void close_probe(vlc_object_t *object) {
     demux_t *demux = (demux_t *)object;
+    if (demux->p_sys->recover) {
+        vlc_mutex_lock(&packet_lock);
+        rendering = false;
+        discard_packet();
+        vlc_mutex_unlock(&packet_lock);
+    }
     demux_Delete(demux->p_sys->original);
     free(demux->p_sys);
 }
