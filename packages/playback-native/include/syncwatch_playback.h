@@ -45,6 +45,7 @@ typedef struct sw_subtitle_selection {
     uint64_t generation;
     uint64_t epoch;
     uint64_t size;
+    int64_t position_ms;
     int32_t track;
     uint32_t subtitle_count;
     char language[SW_SUBTITLE_LANGUAGE_CAPACITY];
@@ -95,6 +96,9 @@ SW_PLAYBACK_API int sw_playback_selected_track(sw_playback *, uint64_t generatio
  * embedded subtitle. Confirm again on the owner before publishing a result. */
 SW_PLAYBACK_API int sw_playback_capture_subtitle(sw_playback *, uint64_t generation, sw_subtitle_selection *);
 SW_PLAYBACK_API int sw_playback_confirm_subtitle(sw_playback *, const sw_subtitle_selection *);
+/* Read from the loaded input only while this selection and seek are current. */
+SW_PLAYBACK_API int sw_playback_read_subtitle_at(sw_playback *, const sw_subtitle_selection *,
+    uint64_t offset, unsigned char *buffer, size_t capacity, size_t *count);
 /* Attach a local external stream to the current input. The native owner pins
  * its descriptor until stop/replacement/close. Submitted is not selected:
  * callers must await actual track enumeration and selected-ID acknowledgement.

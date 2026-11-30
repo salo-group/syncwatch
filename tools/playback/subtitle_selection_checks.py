@@ -5,14 +5,21 @@ import ctypes as c
 import json
 from pathlib import Path
 import sys
+import tempfile
 import time
+import wave
 
 
 class Selection(c.Structure):
     _fields_ = [("owner", c.c_uint64), ("generation", c.c_uint64), ("epoch", c.c_uint64),
                 ("size", c.c_uint64),
+                ("position", c.c_int64),
                 ("track", c.c_int32), ("subtitle_count", c.c_uint32),
                 ("language", c.c_char * 32)]
+
+
+class LookupSuperseded(Exception):
+    pass
 
 
 def check(library, vlc, revision, movie, ambiguous, lookup=None):
@@ -38,6 +45,9 @@ def check(library, vlc, revision, movie, ambiguous, lookup=None):
     capture = bind("capture_subtitle", c.c_uint64, c.POINTER(Selection))
     confirm = bind("confirm_subtitle", c.POINTER(Selection))
     read_at = bind("read_at", c.c_uint64, c.c_uint64, c.c_void_p, c.c_size_t, c.POINTER(c.c_size_t))
+    read_subtitle = bind("read_subtitle_at", c.POINTER(Selection), c.c_uint64, c.c_void_p, c.c_size_t,
+                         c.POINTER(c.c_size_t))
+    attach = bind("attach_track", c.c_uint64, c.c_int, c.c_char_p)
 
     def await_value(read, label):
         deadline = time.monotonic() + 6
@@ -65,38 +75,58 @@ def check(library, vlc, revision, movie, ambiguous, lookup=None):
 
     def observe(player, generation, expected_id, language):
         result = Selection()
-        await_value(lambda: capture(player, generation, c.byref(result)) == 0,
+        await_value(lambda: capture(player, generation, c.byref(result)) == 0 and confirm(player, c.byref(result)) == 0,
                     "The selected subtitle was not captured")
         assert result.generation == generation and result.track == expected_id
         assert result.subtitle_count == 2 and result.language == language
         assert confirm(player, c.byref(result)) == 0
         return result
 
-    def cue(player, generation, selection, expected, expected_match, extra=0, size=None):
+    def cue(player, selection, expected, expected_match, extra=0, interrupt=False):
         buffer = c.create_string_buffer(4096)
         count = c.c_size_t()
+        supplied = 0
 
         def pinned_read(offset, capacity):
-            assert read_at(player, generation, offset, buffer, capacity, c.byref(count)) == 0
+            nonlocal supplied
+            code = read_subtitle(player, c.byref(selection), offset, buffer, capacity, c.byref(count))
+            if interrupt and supplied:
+                assert code == 3 and not count.value
+                raise LookupSuperseded
+            assert code == 0
+            supplied += count.value
+            if interrupt:
+                assert seek(player, selection.generation, selection.position) == 0
             return buffer.raw[:count.value]
 
-        outcome = lookup(size or selection.size, selection.language.decode("ascii"),
-                         selection.subtitle_count + extra, pinned_read)
+        outcome = lookup(selection.size, selection.language.decode("ascii"),
+                         selection.subtitle_count + extra, selection.position, pinned_read)
+        assert not interrupt, "The lookup completed after its seek was superseded"
         assert outcome["activeStartMs"] == expected and outcome["selectedTrackMatched"] == expected_match
-        assert outcome["pinnedInputStable"] and not outcome["heapLimited"] and not outcome["readLimited"]
+        assert outcome["pinnedInputStable"] and not any(outcome[key] for key in
+                   ("heapLimited", "readLimited", "workLimited"))
         assert outcome["sourceViaOwner"]
 
     player = handle()
-    assert create(str(vlc).encode(), revision.encode(), 0, None, c.byref(player)) == 0
+    fixtures = None
     try:
+        fixtures = tempfile.TemporaryDirectory(prefix="sw-subtitle-companions-")
+        assert create(str(vlc).encode(), revision.encode(), 0, None, c.byref(player)) == 0
         assert load(player, 1, str(movie).encode()) == 0
         first, second = choices(player, 1, 2)
         choose(player, 1, first)
+        assert seek(player, 1, 200000) == 0
         old = observe(player, 1, first, b"eng")
+        assert old.position == 200000
         if lookup:
-            cue(player, 1, old, 20, True)
+            cue(player, old, 20, True)
             assert confirm(player, c.byref(old)) == 0
-            cue(player, 1, old, -1, False, extra=1)
+            cue(player, old, -1, False, extra=1)
+            try:
+                cue(player, old, 20, True, interrupt=True)
+            except LookupSuperseded:
+                assert confirm(player, c.byref(old)) == 3
+            old = observe(player, 1, first, b"eng")
         assert seek(player, 1, 1000) == 0
         assert confirm(player, c.byref(old)) == 3
         current = observe(player, 1, first, b"eng")
@@ -105,18 +135,34 @@ def check(library, vlc, revision, movie, ambiguous, lookup=None):
         current = observe(player, 1, first, b"eng")
         choose(player, 1, second)
         assert confirm(player, c.byref(current)) == 3
+        assert seek(player, 1, 200000) == 0
         selected_second = observe(player, 1, second, b"rus")
         if lookup:
-            cue(player, 1, selected_second, 183180, True)
+            cue(player, selected_second, 183180, True)
             assert confirm(player, c.byref(selected_second)) == 0
         choose(player, 1, -1)
         assert capture(player, 1, c.byref(Selection())) == 2
         assert confirm(player, c.byref(selected_second)) == 3
 
+        choose(player, 1, first)
+        audio = Path(fixtures.name) / "companion.wav"
+        with wave.open(str(audio), "wb") as track:
+            track.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+            track.writeframes(bytes(16000))
+        assert attach(player, 1, 0, str(audio).encode()) == 0
+        previous_movie = observe(player, 1, first, b"eng")
         assert load(player, 2, str(ambiguous).encode()) == 0
-        assert confirm(player, c.byref(selected_second)) == 3
+        assert confirm(player, c.byref(previous_movie)) == 3
         if lookup:
-            cue(player, 2, old, -1, False, size=ambiguous.stat().st_size)
+            buffer = c.create_string_buffer(4096)
+            count = c.c_size_t()
+            def read_ambiguous(offset, capacity):
+                assert read_at(player, 2, offset, buffer, capacity, c.byref(count)) == 0
+                return buffer.raw[:count.value]
+            outcome = lookup(ambiguous.stat().st_size, "eng", 2, 200000, read_ambiguous)
+            assert outcome["activeStartMs"] == -1 and not outcome["selectedTrackMatched"]
+            assert outcome["pinnedInputStable"] and not any(outcome[key] for key in
+                       ("heapLimited", "readLimited", "workLimited"))
         for track in choices(player, 2, 2):
             choose(player, 2, track)
             result = Selection()
@@ -124,14 +170,22 @@ def check(library, vlc, revision, movie, ambiguous, lookup=None):
             assert not result.generation
     finally:
         close(player)
+        if fixtures:
+            fixtures.cleanup()
     next_player = handle()
     assert create(str(vlc).encode(), revision.encode(), 0, None, c.byref(next_player)) == 0
     try:
         assert load(next_player, 1, str(movie).encode()) == 0
-        assert confirm(next_player, c.byref(old)) == 3
+        next_first, _ = choices(next_player, 1, 2)
+        choose(next_player, 1, next_first)
+        equivalent = observe(next_player, 1, next_first, b"eng")
+        assert equivalent.owner != old.owner
+        equivalent.owner = old.owner
+        assert confirm(next_player, c.byref(equivalent)) == 3
     finally:
         close(next_player)
     return {"selectedTracks": 2, "seekInvalidates": True, "selectionInvalidates": True, "ownerScoped": True,
+            "activeLookupCancelled": lookup is not None, "externalAudioSupported": True,
             "replacementInvalidates": True, "disabledRefused": True, "duplicatesRefused": True,
             "matchesThroughPinnedInput": lookup is not None}
 

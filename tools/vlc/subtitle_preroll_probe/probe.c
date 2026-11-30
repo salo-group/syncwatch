@@ -196,7 +196,7 @@ int main(int argc, char **argv) {
     char language[SW_SUBTITLE_LANGUAGE_CAPACITY];
     bool bound = argc == 6 && !strcmp(argv[1], "--selection-pipe");
     if (bound) {
-        if (!sw_subtitle_language(argv[2], language) || !number(argv[3], 256, &track_count) ||
+        if (!sw_subtitle_language(argv[2], language) || !language[0] || !number(argv[3], 256, &track_count) ||
             !track_count || !number(argv[4], INT32_MAX, &target_ms) ||
             !number(argv[5], INT64_MAX, &owner_size) || !owner_size)
             return 2;

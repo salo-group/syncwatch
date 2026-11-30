@@ -20,6 +20,7 @@ sys.path.insert(0, str(HERE.parents[1] / "native"))
 from fixtures import embedded_tracks
 from native_context import BuildContext
 from source_profile import ROOT, materialize, profile_data, read_snapshot
+from package_report import inventory
 from subtitle_seek_fixtures import compressed_cues, without_cues
 
 
@@ -82,9 +83,9 @@ class NativeBuild:
         return subprocess.check_output([str(executable), *map(str, arguments)], cwd=self.directory,
                                        env=self.env, stdin=subprocess.DEVNULL, text=True, timeout=10).strip()
 
-    def lookup(self, size, language, count, read):
+    def lookup(self, size, language, count, position, read):
         executable = self.directory / ("subtitle-probe.exe" if self.windows else "subtitle-probe")
-        arguments = [str(executable), "--selection-pipe", language, str(count), "200000", str(size)]
+        arguments = [str(executable), "--selection-pipe", language, str(count), str(position), str(size)]
         with subprocess.Popen(arguments, cwd=self.directory, env=self.env,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
             timer = threading.Timer(10, process.kill)
@@ -193,6 +194,21 @@ def observe(build, path, track, position, limit, expected_start, expected_bytes,
     return result
 
 
+def verify_vlc_runtime(library, revision):
+    """Check the runtime files against the build report from a verified archive."""
+    package = library.parent.parent
+    report_path = package / "build-report.json"
+    if report_path.is_symlink():
+        raise ValueError("The VLC build report must be a regular file")
+    report = json.loads(report_path.read_bytes())
+    prefixes = ("bin/", "lib/", "share/")
+    expected = {name: value for name, value in report["files"].items() if name.startswith(prefixes)}
+    observed = {name: value for name, value in inventory(package).items() if name.startswith(prefixes)}
+    if (report["sources"]["vlc"]["revision"] != revision or expected != observed
+            or library.relative_to(package).as_posix() not in observed):
+        raise ValueError("The exact pinned VLC runtime payload is required")
+
+
 def verify(sources, indexed_fixture, jobs, selection=None):
     profile = profile_data()
     with tempfile.TemporaryDirectory(prefix="sw-subtitle-") as temporary:
@@ -222,9 +238,10 @@ def verify(sources, indexed_fixture, jobs, selection=None):
             sys.path.insert(0, str(ROOT / "tools/playback"))
             from subtitle_selection_checks import check
             playback, vlc, ambiguous = map(lambda path: Path(path).resolve(), selection)
+            revision = profile["sources"]["vlc"]["revision"]
+            verify_vlc_runtime(vlc, revision)
             observations["liveSelection"] = check(
-                playback, vlc, profile["sources"]["vlc"]["revision"], indexed_fixture, ambiguous,
-                build.lookup)
+                playback, vlc, revision, indexed_fixture, ambiguous, build.lookup)
         for name, specification in originals.items():
             read_snapshot(scope / name, specification)
         return {"target": build.context.target,
@@ -238,7 +255,7 @@ def main():
     parser.add_argument("indexed_fixture", type=Path, help="Authored overlap and independent-track Matroska fixture")
     parser.add_argument("--jobs", type=int, choices=range(1, 5), default=2)
     parser.add_argument("--selection", nargs=3, metavar=("PLAYBACK", "VLC", "AMBIGUOUS_MKV"),
-                        help="Bind the parser to the native selection from the two-language fixture")
+                        help="Use a verified native playback library and VLC runtime with the two-language fixture")
     options = parser.parse_args()
     print(json.dumps(verify(options.sources.resolve(), options.indexed_fixture.resolve(), options.jobs,
                             options.selection),
