@@ -13,6 +13,7 @@ int poll(struct pollfd *, unsigned, int);
 #include <vlc_stream.h>
 #include <stdatomic.h>
 #include <string.h>
+#include "subtitle_preroll_probe/clock_samples.h"
 #include "subtitle_preroll_probe/memory.h"
 
 /* Reuse the native verifier's restricted loader for the specified SDK. */
@@ -69,10 +70,11 @@ PROBE_EXPORT uint64_t sw_subtitle_probe_seek_epoch(void) {
 }
 
 PROBE_EXPORT bool sw_subtitle_probe_offer(unsigned selection, uint64_t epoch, int64_t target,
-                                        int64_t start, int64_t end, const void *bytes, size_t size) {
+                                        int64_t start_us, int64_t end_us, const void *bytes, size_t size) {
     unsigned mask = selection & 3u;
-    if ((mask != 1 && mask != 2) || start < 0 || start > target || target >= end ||
-        end >= INT64_MAX / (CLOCK_FREQ / 1000) || !bytes || !size || size > SW_SUBTITLE_HEAP_LIMIT)
+    if ((mask != 1 && mask != 2) || target < 0 || target > INT32_MAX ||
+        start_us < 0 || start_us > VLC_TICK_FROM_MS(target) || VLC_TICK_FROM_MS(target) >= end_us ||
+        end_us > SW_CLOCK_TIMESTAMP_LIMIT || !bytes || !size || size > SW_SUBTITLE_HEAP_LIMIT)
         return false;
     vlc_mutex_lock(&packet_lock);
     block_t *block = NULL;
@@ -80,8 +82,8 @@ PROBE_EXPORT bool sw_subtitle_probe_offer(unsigned selection, uint64_t epoch, in
         block = block_Alloc(size);
         if (block) {
             memcpy(block->p_buffer, bytes, size);
-            block->i_pts = block->i_dts = VLC_TICK_0 + VLC_TICK_FROM_MS(start);
-            block->i_length = VLC_TICK_FROM_MS(end - start);
+            block->i_pts = block->i_dts = VLC_TICK_0 + start_us;
+            block->i_length = end_us - start_us;
             block->i_flags = BLOCK_FLAG_TYPE_I;
             pending.block = block;
             pending.selection = selection;
@@ -118,14 +120,62 @@ static void finish_seek(vlc_tick_t target, int status) {
     vlc_mutex_unlock(&packet_lock);
 }
 
+typedef struct {
+    int64_t presentation_us;
+    size_t size;
+    uint8_t bytes[SW_CLOCK_SAMPLE_BYTES];
+} encoded_sample;
+
+typedef struct {
+    encoded_sample packets[SW_CLOCK_SAMPLE_COUNT];
+    unsigned count;
+    bool unavailable;
+} clock_capture;
+
 struct demux_sys_t {
     es_out_t forwarding;
     es_out_t *output;
     demux_t *original;
     es_out_id_t *subtitles[2];
     es_out_id_t *video;
+    clock_capture *clock;
     bool recover;
 };
+
+/* The fixture controls one native input at a time. Snapshot both samples together. */
+static clock_capture *active_clock;
+
+PROBE_EXPORT bool sw_subtitle_probe_read_clock(encoded_sample *output, size_t size) {
+    vlc_mutex_lock(&packet_lock);
+    bool ready = output && active_clock && size == sizeof(active_clock->packets) &&
+                 !active_clock->unavailable && active_clock->count == SW_CLOCK_SAMPLE_COUNT;
+    if (ready)
+        memcpy(output, active_clock->packets, sizeof(active_clock->packets));
+    vlc_mutex_unlock(&packet_lock);
+    return ready;
+}
+
+static void disable_clock(clock_capture *clock) {
+    if (!clock) return;
+    vlc_mutex_lock(&packet_lock);
+    clock->unavailable = true;
+    vlc_mutex_unlock(&packet_lock);
+}
+
+static void capture_clock(clock_capture *clock, const block_t *block) {
+    if (!clock || clock->unavailable || clock->count == SW_CLOCK_SAMPLE_COUNT)
+        return;
+    if (!block->i_buffer || block->i_buffer > SW_CLOCK_SAMPLE_BYTES) {
+        disable_clock(clock);
+        return;
+    }
+    vlc_mutex_lock(&packet_lock);
+    encoded_sample *sample = &clock->packets[clock->count++];
+    sample->presentation_us = block->i_pts - VLC_TICK_0;
+    sample->size = block->i_buffer;
+    memcpy(sample->bytes, block->p_buffer, sample->size);
+    vlc_mutex_unlock(&packet_lock);
+}
 
 static demux_sys_t *state(es_out_t *out) {
     return (demux_sys_t *)out->p_sys;
@@ -134,7 +184,12 @@ static demux_sys_t *state(es_out_t *out) {
 static es_out_id_t *add_stream(es_out_t *out, const es_format_t *format) {
     demux_sys_t *owner = state(out);
     es_out_id_t *id = es_out_Add(owner->output, format);
-    if (id && format->i_cat == VIDEO_ES && !owner->video) owner->video = id;
+    if (id && format->i_cat == VIDEO_ES) {
+        if (owner->video)
+            disable_clock(owner->clock);
+        else
+            owner->video = id;
+    }
     if (id && format->i_cat == SPU_ES && format->psz_language) {
         if (!strcmp(format->psz_language, "eng")) owner->subtitles[0] = id;
         if (!strcmp(format->psz_language, "rus")) owner->subtitles[1] = id;
@@ -171,8 +226,10 @@ static int send_block(es_out_t *out, es_out_id_t *id, block_t *block) {
             block_Release(block);
             return VLC_SUCCESS;
         }
-        if (id == owner->video && block->i_pts > VLC_TICK_INVALID)
+        if (id == owner->video && block->i_pts > VLC_TICK_INVALID) {
+            capture_clock(owner->clock, block);
             send_packet(owner, block->i_pts);
+        }
     }
     return es_out_Send(owner->output, id, block);
 }
@@ -181,7 +238,10 @@ static void remove_stream(es_out_t *out, es_out_id_t *id) {
     demux_sys_t *owner = state(out);
     for (unsigned i = 0; i < 2; i++)
         if (owner->subtitles[i] == id) owner->subtitles[i] = NULL;
-    if (owner->video == id) owner->video = NULL;
+    if (owner->video == id) {
+        disable_clock(owner->clock);
+        owner->video = NULL;
+    }
     es_out_Del(owner->output, id);
 }
 
@@ -211,6 +271,9 @@ static int demux_frame(demux_t *demux) {
 
 static int demux_command(demux_t *demux, int query, va_list arguments) {
     demux_sys_t *owner = demux->p_sys;
+    if ((query == DEMUX_SET_TIME || query == DEMUX_SET_POSITION) &&
+        owner->clock && owner->clock->count < SW_CLOCK_SAMPLE_COUNT)
+        disable_clock(owner->clock);
     if (owner->recover && query == DEMUX_SET_TIME) {
         va_list copy;
         va_copy(copy, arguments);
@@ -249,6 +312,8 @@ static int open_probe(vlc_object_t *object) {
     }
     owner->output = demux->out;
     owner->recover = atomic_exchange_explicit(&render_next_input, false, memory_order_acq_rel);
+    if (owner->recover)
+        owner->clock = calloc(1, sizeof(*owner->clock));
     owner->forwarding = (es_out_t){
         .pf_add = add_stream, .pf_send = send_block, .pf_del = remove_stream, .pf_control = control_stream,
         .p_sys = (es_out_sys_t *)owner,
@@ -260,6 +325,7 @@ static int open_probe(vlc_object_t *object) {
     owner->original = demux_New(object, "avformat", demux->psz_location, proxy, &owner->forwarding);
     if (!owner->original) {
         vlc_stream_Delete(proxy);
+        free(owner->clock);
         free(owner);
         return VLC_EGENERIC;
     }
@@ -270,6 +336,7 @@ static int open_probe(vlc_object_t *object) {
         vlc_mutex_lock(&packet_lock);
         seek_epoch++;
         rendering = true;
+        active_clock = owner->clock;
         vlc_mutex_unlock(&packet_lock);
     }
     return VLC_SUCCESS;
@@ -280,10 +347,12 @@ static void close_probe(vlc_object_t *object) {
     if (demux->p_sys->recover) {
         vlc_mutex_lock(&packet_lock);
         rendering = false;
+        active_clock = NULL;
         discard_packet();
         vlc_mutex_unlock(&packet_lock);
     }
     demux_Delete(demux->p_sys->original);
+    free(demux->p_sys->clock);
     free(demux->p_sys);
 }
 

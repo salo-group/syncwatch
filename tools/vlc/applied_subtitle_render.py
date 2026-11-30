@@ -3,6 +3,7 @@
 
 import contextlib
 import ctypes as c
+import hashlib
 
 from applied_subtitle_check import POINTER, fixture_player, select_applied, subtitle_tracks, wait_for
 
@@ -11,6 +12,10 @@ WIDTH, HEIGHT = 320, 180
 PITCH = WIDTH * 4
 LOCK = c.CFUNCTYPE(POINTER, POINTER, c.POINTER(POINTER))
 DISPLAY = c.CFUNCTYPE(None, POINTER, POINTER)
+
+
+class EncodedSample(c.Structure):
+    _fields_ = [("presentation_us", c.c_int64), ("size", c.c_size_t), ("data", c.c_ubyte * (64 * 1024))]
 
 
 class Frames:
@@ -37,7 +42,8 @@ class Frames:
         self.latest = (self.latest[0] + 1, marker, white(0, split), white(split, len(pixels)))
 
 
-def check(playback, library, plugin, movie, revision, lookup):
+def check(playback, library, plugin, movie, revision, lookup, *, expected_origin=0,
+          expected_intervals=((20000, 220000000), (183180000, 220000000))):
     input_api = c.CDLL(str(playback))
 
     def binding(api, name, result, *arguments):
@@ -65,6 +71,7 @@ def check(playback, library, plugin, movie, revision, lookup):
         enable = binding(extension, "sw_subtitle_probe_enable_render", None)
         state = binding(extension, "sw_subtitle_probe_state", c.c_uint)
         epoch = binding(extension, "sw_subtitle_probe_seek_epoch", c.c_uint64)
+        read_clock = binding(extension, "sw_subtitle_probe_read_clock", c.c_bool, c.POINTER(EncodedSample), c.c_size_t)
         offer = binding(extension, "sw_subtitle_probe_offer", c.c_bool, c.c_uint, c.c_uint64, c.c_int64, c.c_int64,
                         c.c_int64, c.c_char_p, c.c_size_t)
         seek = native("media_player_set_time", None, POINTER, c.c_int64)
@@ -79,6 +86,11 @@ def check(playback, library, plugin, movie, revision, lookup):
         wait_for(lambda: frames.latest[0] >= 3 and 105 <= frames.latest[1] <= 145,
                  "The unmarked source frame did not appear")
         assert not any(frames.latest[2:])
+        samples = (EncodedSample * 2)()
+        wait_for(lambda: read_clock(samples, c.sizeof(samples)), "The input did not provide two encoded video timestamps")
+        assert not read_clock(samples, c.sizeof(samples) - 1)
+        clock_samples = [(sample.presentation_us, hashlib.sha256(memoryview(sample.data)[:sample.size]).digest())
+                         for sample in samples]
 
         buffer = c.create_string_buffer(4096)
         count = c.c_size_t()
@@ -88,9 +100,10 @@ def check(playback, library, plugin, movie, revision, lookup):
             return buffer.raw[:count.value]
 
         def caption(language, position):
-            result = lookup(size.value, language, 2, position, read)
+            result = lookup(size.value, language, 2, position, read, clock_samples=clock_samples)
+            assert result["timelineMatched"] and result["timelineOriginUs"] == expected_origin, result
             payload = result["captionPayload"]
-            return result["activeStartMs"], result["activeEndMs"], payload, len(payload)
+            return result["activeStartUs"], result["activeEndUs"], payload, len(payload)
 
         def marked_frame(previous, position, marker, subtitle):
             def matches():
@@ -113,12 +126,19 @@ def check(playback, library, plugin, movie, revision, lookup):
             return marked_frame(previous, position, marker, subtitle)
 
         position = 200000
+        stamp, digest = clock_samples[1]
+        for invalid in (list(reversed(clock_samples)), [clock_samples[0], (stamp + 1, digest)]):
+            refused = lookup(size.value, "eng", 2, position, read, clock_samples=invalid)
+            assert refused["selectedTrackMatched"] and not refused["timelineMatched"] and not refused["captionPayload"]
         bright, dark = range(170, 216), range(45, 91)
         first_state = select_applied(native, state, player, first, 1)
+        assert caption("eng", 19) == (-1, -1, b"", 0)
+        at_start = caption("eng", 20)
+        assert at_start[:2] == expected_intervals[0] and at_start[2], at_start[:2]
         control_frame = seek_and_observe(position, bright, (False, False))
         first_epoch = epoch()
         first_packet = caption("eng", position)
-        assert first_packet[:2] == (20, 220000) and first_packet[2]
+        assert first_packet[:2] == expected_intervals[0] and first_packet[2], first_packet[:2]
         assert offer(first_state, first_epoch, position, *first_packet)
         assert not offer(first_state, first_epoch, position, *first_packet)
         first_frame = seek_and_observe(position, bright, (False, True))
@@ -128,7 +148,7 @@ def check(playback, library, plugin, movie, revision, lookup):
         second_epoch = epoch()
         assert not offer(first_state, second_epoch, position, *first_packet)
         second_packet = caption("rus", position)
-        assert second_packet[:2] == (183180, 220000) and second_packet[2]
+        assert second_packet[:2] == expected_intervals[1] and second_packet[2], second_packet[:2]
         assert offer(second_state, second_epoch, position, *second_packet)
         second_frame = seek_and_observe(position, bright, (True, False))
 
@@ -137,11 +157,20 @@ def check(playback, library, plugin, movie, revision, lookup):
         elapsed_frame = marked_frame(frames.latest[0], 220000, dark, (False, False))
 
         after_expiry = 225000
+        at_end = caption("rus", 220000)
+        if expected_intervals[1][1] > 220000000:
+            assert at_end[:2] == expected_intervals[1] and at_end[2], at_end[:2]
+        else:
+            assert at_end == (-1, -1, b"", 0)
+        assert caption("rus", 220001) == (-1, -1, b"", 0)
+        assert caption("eng", 223000) == (-1, -1, b"", 0)
         assert caption("rus", after_expiry) == (-1, -1, b"", 0)
         assert offer(second_state, epoch(), position, *second_packet)
         expired_frame = seek_and_observe(after_expiry, dark, (False, False))
         clean_frame = seek_and_observe(position, bright, (False, False))
-        return {"controlFrame": control_frame, "firstFrame": first_frame, "secondFrame": second_frame,
+        return {"timelineOriginUs": expected_origin, "mismatchedClockRefused": True,
+                "packetIntervalsUs": [first_packet[:2], second_packet[:2]],
+                "controlFrame": control_frame, "firstFrame": first_frame, "secondFrame": second_frame,
                 "elapsedFrame": elapsed_frame, "samePositionInvalidates": True,
                 "expiredFrame": expired_frame,
                 "supersededFrame": clean_frame, "staleSelectionRefused": True, "physicalOutputAccepted": False}

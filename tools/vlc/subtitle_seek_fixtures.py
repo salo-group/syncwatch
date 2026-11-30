@@ -45,6 +45,23 @@ def without_cues(original):
     return original[:segment[1]] + _element(0x18538067, body) + original[segment[3]:]
 
 
+def fractional_timebase(original):
+    """Change the authored timestamp scale from 1000000 to 1000001 ns."""
+    segment = next(e for e in _elements(original, 0, len(original)) if e[0] == 0x18538067)
+    info = next(e for e in _elements(original, segment[2], segment[3]) if e[0] == 0x1549a966)
+    fields = list(_elements(original, info[2], info[3]))
+    _, _, start, end = next(e for e in fields if e[0] == 0x2ad7b1)
+    if int.from_bytes(original[start:end], "big") != 1_000_000:
+        raise ValueError("The authored scale must start at one millisecond")
+    output = bytearray(original)
+    output[start:end] = (1_000_001).to_bytes(end - start, "big")
+    # Keep offsets intact and void the checksum for the changed Info element.
+    for tag, header, _, _ in fields:
+        if tag == 0xbf:
+            output[header] = 0xec
+    return output
+
+
 def compressed_cues(original, packet_bytes, count=1, *, laces=1, additional_bytes=0,
                     compressed=True, place_in_video_cluster=False):
     """Keep authored A/V blocks; rebuild exact seek offsets around compressed ASS cues."""

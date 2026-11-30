@@ -21,7 +21,7 @@ from fixtures import embedded_tracks
 from native_context import BuildContext
 from source_profile import ROOT, materialize, profile_data, read_snapshot
 from package_report import inventory
-from subtitle_seek_fixtures import compressed_cues, without_cues
+from subtitle_seek_fixtures import compressed_cues, fractional_timebase, without_cues
 
 
 HEAP_LIMIT = 4 * 1024 * 1024
@@ -83,9 +83,14 @@ class NativeBuild:
         return subprocess.check_output([str(executable), *map(str, arguments)], cwd=self.directory,
                                        env=self.env, stdin=subprocess.DEVNULL, text=True, timeout=10).strip()
 
-    def lookup(self, size, language, count, position, read):
+    def lookup(self, size, language, count, position, read, *, clock_samples=None):
         executable = self.directory / ("subtitle-probe.exe" if self.windows else "subtitle-probe")
         arguments = [str(executable), "--selection-pipe", language, str(count), str(position), str(size)]
+        if clock_samples is not None:
+            if len(clock_samples) != 2 or any(len(digest) != 32 for _, digest in clock_samples):
+                raise ValueError("Two complete SHA-256 clock samples are required")
+            clock_request = b"".join(stamp.to_bytes(8, "little") + digest for stamp, digest in clock_samples)
+            arguments.append("--match-clock")
         with subprocess.Popen(arguments, cwd=self.directory, env=self.env,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
             timer = threading.Timer(10, process.kill)
@@ -93,6 +98,9 @@ class NativeBuild:
             supplied = 0
             caption = b""
             try:
+                if clock_samples is not None:
+                    process.stdin.write(clock_request)
+                    process.stdin.flush()
                 while True:
                     line = process.stdout.readline(512)
                     if not line.endswith(b"\n"):
@@ -111,10 +119,11 @@ class NativeBuild:
                                 outcome["captionBytes"] != len(caption)):
                             raise ValueError("The subtitle probe did not account for the exchanged bytes")
                         if caption and (not outcome["selectedTrackMatched"] or not
-                                        0 <= outcome["activeStartMs"] <= position < outcome["activeEndMs"] or
+                                        0 <= outcome["activeStartUs"] <= position * 1000 < outcome["activeEndUs"] or
+                                        (clock_samples is not None and not outcome["timelineMatched"]) or
                                         any(outcome[key] for key in ("heapLimited", "readLimited", "workLimited"))):
                             raise ValueError("The subtitle packet does not match the requested seek")
-                        if not caption and (outcome["activeStartMs"], outcome["activeEndMs"]) != (-1, -1):
+                        if not caption and (outcome["activeStartUs"], outcome["activeEndUs"]) != (-1, -1):
                             raise ValueError("The subtitle probe returned an interval without a packet")
                         outcome["captionPayload"] = caption
                         return outcome
@@ -228,7 +237,7 @@ def verify_vlc_runtime(library, revision):
         raise ValueError("The exact pinned VLC runtime payload is required")
 
 
-def verify(sources, indexed_fixture, jobs, selection=None, render=None):
+def verify(sources, indexed_fixture, jobs, selection=None, render=None, shifted=None):
     profile = profile_data()
     with tempfile.TemporaryDirectory(prefix="sw-subtitle-") as temporary:
         scope = Path(temporary)
@@ -265,6 +274,14 @@ def verify(sources, indexed_fixture, jobs, selection=None, render=None):
                 from applied_subtitle_render import check as check_render
                 plugin, marked = map(lambda path: Path(path).resolve(), render)
                 observations["renderedSelection"] = check_render(playback, vlc, plugin, marked, revision, build.lookup)
+                if shifted:
+                    observations["shiftedSelection"] = check_render(
+                        playback, vlc, plugin, shifted.resolve(), revision, build.lookup, expected_origin=5_000_000)
+                    fractional = scope / "fractional-shifted.mkv"
+                    fractional.write_bytes(fractional_timebase(shifted.read_bytes()))
+                    observations["fractionalSelection"] = check_render(
+                        playback, vlc, plugin, fractional, revision, build.lookup, expected_origin=5_000_005,
+                        expected_intervals=((20_000, 220_000_219), (183_180_183, 220_000_219)))
         for name, specification in originals.items():
             read_snapshot(scope / name, specification)
         return {"target": build.context.target,
@@ -281,11 +298,14 @@ def main():
                         help="Use a verified native playback library and VLC runtime with the two-language fixture")
     parser.add_argument("--render", nargs=2, metavar=("PROBE_MODULE", "MARKED_MKV"),
                         help="Render recovered packets in the two-track fixture with marked seek frames")
+    parser.add_argument("--shifted", type=Path, help="Repeat the output check with a shifted copy of the marked fixture")
     options = parser.parse_args()
     if options.render and not options.selection:
         parser.error("--render requires --selection")
+    if options.shifted and not options.render:
+        parser.error("--shifted requires --render")
     print(json.dumps(verify(options.sources.resolve(), options.indexed_fixture.resolve(), options.jobs,
-                            options.selection, options.render),
+                            options.selection, options.render, options.shifted),
                      indent=2, sort_keys=True))
 
 

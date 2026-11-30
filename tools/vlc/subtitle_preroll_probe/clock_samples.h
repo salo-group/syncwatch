@@ -1,0 +1,10 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#ifndef SW_SUBTITLE_CLOCK_SAMPLES_H
+#define SW_SUBTITLE_CLOCK_SAMPLES_H
+
+#include <stdint.h>
+
+enum { SW_CLOCK_SAMPLE_COUNT = 2, SW_CLOCK_SAMPLE_BYTES = 64 * 1024, SW_CLOCK_DIGEST_BYTES = 32 };
+#define SW_CLOCK_TIMESTAMP_LIMIT (INT64_MAX / 4)
+
+#endif
