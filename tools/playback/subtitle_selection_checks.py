@@ -106,6 +106,12 @@ def check(library, vlc, revision, movie, ambiguous, lookup=None):
         assert outcome["pinnedInputStable"] and not any(outcome[key] for key in
                    ("heapLimited", "readLimited", "workLimited"))
         assert outcome["sourceViaOwner"]
+        if expected >= 0:
+            text = b"Long caption" if selection.language == b"eng" else b"Late caption"
+            assert outcome["captionPayload"] == b"0,0,Default,,0,0,0,," + text
+            assert outcome["activeEndMs"] == 220000
+        else:
+            assert outcome["captionPayload"] == b""
 
     player = handle()
     fixtures = None

@@ -14,6 +14,7 @@ typedef struct {
 
 /* One request at a time in the dedicated, single-threaded demuxer. */
 bool sw_subtitle_memory_begin(size_t limit);
+bool sw_subtitle_memory_refused(void);
 bool sw_subtitle_memory_finish(sw_subtitle_memory_result *result);
 
 void *sw_subtitle_malloc(size_t size);

@@ -26,6 +26,10 @@ bool sw_subtitle_memory_begin(size_t limit) {
     return true;
 }
 
+bool sw_subtitle_memory_refused(void) {
+    return budget.result.refused;
+}
+
 bool sw_subtitle_memory_finish(sw_subtitle_memory_result *result) {
     if (!budget.limit || budget.live)
         return false;

@@ -91,16 +91,35 @@ class NativeBuild:
             timer = threading.Timer(10, process.kill)
             timer.start()
             supplied = 0
+            caption = b""
             try:
                 while True:
                     line = process.stdout.readline(512)
                     if not line.endswith(b"\n"):
                         raise ValueError("The subtitle probe stopped before completing the lookup")
+                    if line.startswith(b"caption "):
+                        length = int(line[8:])
+                        if caption or not 0 < length <= HEAP_LIMIT:
+                            raise ValueError("The subtitle probe returned a packet outside its scope")
+                        caption = process.stdout.read(length)
+                        if len(caption) != length:
+                            raise ValueError("The subtitle probe returned an incomplete packet")
+                        continue
                     if not line.startswith(b"read "):
                         outcome = json.loads(line)
-                        if process.wait(timeout=10) or outcome["sourceBytes"] != supplied:
-                            raise ValueError("The subtitle probe did not account for the supplied bytes")
+                        if (process.wait(timeout=10) or process.stdout.read(1) or outcome["sourceBytes"] != supplied or
+                                outcome["captionBytes"] != len(caption)):
+                            raise ValueError("The subtitle probe did not account for the exchanged bytes")
+                        if caption and (not outcome["selectedTrackMatched"] or not
+                                        0 <= outcome["activeStartMs"] <= position < outcome["activeEndMs"] or
+                                        any(outcome[key] for key in ("heapLimited", "readLimited", "workLimited"))):
+                            raise ValueError("The subtitle packet does not match the requested seek")
+                        if not caption and (outcome["activeStartMs"], outcome["activeEndMs"]) != (-1, -1):
+                            raise ValueError("The subtitle probe returned an interval without a packet")
+                        outcome["captionPayload"] = caption
                         return outcome
+                    if caption:
+                        raise ValueError("The subtitle probe requested bytes after returning a packet")
                     offset, capacity = map(int, line[5:].split())
                     if not 0 <= offset <= size or not 0 < capacity <= min(4096, 512 * 1024 - supplied):
                         raise ValueError("The subtitle probe requested bytes outside its scope")

@@ -107,7 +107,7 @@ static int64_t seek_fixture(void *opaque, int64_t offset, int whence) {
 }
 
 static bool cue_is_active(AVFormatContext *format, fixture_reader *reader, AVPacket *packet,
-                          int track, int64_t cue, int64_t target, int *caption_bytes) {
+                          int track, int64_t cue, int64_t target) {
     while (!expired(reader) && !reader->read_limit && reader->packets < MAX_PACKETS) {
         int status = av_read_frame(format, packet);
         if (status < 0) {
@@ -121,18 +121,18 @@ static bool cue_is_active(AVFormatContext *format, fixture_reader *reader, AVPac
         bool found = matches && packet->duration > target - cue;
         bool done = selected && packet->pts >= cue;
         if (found)
-            *caption_bytes = packet->size;
-        if (matches && !found)
+            return true;
+        if (matches)
             reader->expired_cues++;
         av_packet_unref(packet);
         if (done)
-            return found;
+            return false;
     }
     return false;
 }
 
 static int64_t find_active_cue(AVFormatContext *format, fixture_reader *reader, AVPacket *packet,
-                               int video, int track, int64_t target_ms, int *caption_bytes) {
+                               int video, int track, int64_t target_ms, int64_t *end_ms) {
     AVStream *pictures = format->streams[video];
     AVStream *captions = format->streams[track];
     const AVRational milliseconds = {1, 1000};
@@ -157,8 +157,12 @@ static int64_t find_active_cue(AVFormatContext *format, fixture_reader *reader, 
             reader->failed = true;
             break;
         }
-        if (cue_is_active(format, reader, packet, track, candidates[i], target, caption_bytes))
+        if (cue_is_active(format, reader, packet, track, candidates[i], target)) {
+            int64_t start = packet->pts;
+            int64_t end = packet->duration <= INT64_MAX - start ? start + packet->duration : INT64_MAX;
+            *end_ms = av_rescale_q(end, captions->time_base, milliseconds);
             return av_rescale_q(candidates[i], captions->time_base, milliseconds);
+        }
     }
     return -1;
 }
@@ -216,7 +220,7 @@ int main(int argc, char **argv) {
     AVIOContext *io = NULL;
     AVPacket *packet = NULL;
     int64_t active = -1;
-    int caption_bytes = 0;
+    int64_t end_ms = -1;
     bool parsed = false, stable = false, have_extent = false, matched = false;
     uint64_t size, initial_position;
     if (bound) {
@@ -264,10 +268,9 @@ int main(int argc, char **argv) {
         goto cleanup;
     packet = av_packet_alloc();
     if (packet)
-        active = find_active_cue(format, &reader, packet, video, track, (int64_t)target_ms, &caption_bytes);
+        active = find_active_cue(format, &reader, packet, video, track, (int64_t)target_ms, &end_ms);
 
 cleanup:
-    av_packet_free(&packet);
     avformat_close_input(&format);
     if (io) {
         av_freep(&io->buffer);
@@ -281,24 +284,31 @@ cleanup:
                  current_size == size && current_position == initial_position;
     }
     sw_media_input_close(reader.input);
+    bool work_limit = expired(&reader) || reader.packets >= MAX_PACKETS;
+    if (!stable || reader.failed || reader.read_limit || work_limit || sw_subtitle_memory_refused() ||
+        active < 0 || active > (int64_t)target_ms || end_ms <= (int64_t)target_ms || !packet || packet->size <= 0) {
+        active = -1;
+        end_ms = -1;
+    }
+    int caption_bytes = active >= 0 ? packet->size : 0;
+    bool written = true;
+    if (bound && caption_bytes)
+        written = printf("caption %d\n", caption_bytes) > 0 &&
+                  fwrite(packet->data, 1, (size_t)caption_bytes, stdout) == (size_t)caption_bytes;
+    av_packet_free(&packet);
     sw_subtitle_memory_result memory;
     if (!sw_subtitle_memory_finish(&memory)) {
         fputs("The demuxer retained charged allocations after cleanup\n", stderr);
         return 1;
     }
-    bool work_limit = expired(&reader) || reader.packets >= MAX_PACKETS;
-    if (!stable || reader.failed || reader.read_limit || work_limit || memory.refused) {
-        active = -1;
-        caption_bytes = 0;
-    }
-    printf("{\"activeStartMs\":%" PRId64 ",\"captionBytes\":%d,\"sourceBytes\":%zu,"
+    printf("{\"activeStartMs\":%" PRId64 ",\"activeEndMs\":%" PRId64 ",\"captionBytes\":%d,\"sourceBytes\":%zu,"
            "\"peakHeapBytes\":%zu,\"heapLimited\":%s,\"readLimited\":%s,\"workLimited\":%s,"
            "\"pinnedInputStable\":%s,\"packets\":%u,\"expiredSelectedCues\":%u,\"selectedTrackMatched\":%s,"
            "\"sourceViaOwner\":%s}\n",
-           active, caption_bytes, reader.bytes, memory.peak_bytes,
+           active, end_ms, caption_bytes, reader.bytes, memory.peak_bytes,
            memory.refused ? "true" : "false", reader.read_limit ? "true" : "false",
            work_limit ? "true" : "false", stable ? "true" : "false", reader.packets, reader.expired_cues,
            matched ? "true" : "false", bound ? "true" : "false");
     bool limited = reader.read_limit || work_limit || memory.refused;
-    return stable && (limited || (parsed && !reader.failed)) ? 0 : 1;
+    return written && !fflush(stdout) && stable && (limited || (parsed && !reader.failed)) ? 0 : 1;
 }
