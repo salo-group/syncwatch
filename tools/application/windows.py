@@ -7,6 +7,7 @@ import shutil
 import subprocess
 
 from candidate_tree import Component
+from account_origin import stage as stage_account_origin
 from receipts import ROOT, require_host
 
 
@@ -55,6 +56,7 @@ def prepare(arguments, work):
     for name in ("LICENSE.txt", "ThirdPartyNotices.txt"):
         shutil.copy2(dotnet.parent / name, runtime / name)
     shutil.copy2(ROOT / "LICENSE", application / "LICENSE")
+    stage_account_origin(application, arguments.account_service_origin)
     return [Component(application, "SyncWatch"),
             Component(arguments.media_package, "SyncWatch/Media"),
             Component(arguments.helper_package, "SyncWatch/Syncplay"),

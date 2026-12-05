@@ -8,6 +8,7 @@ import subprocess
 import zipfile
 
 from candidate_tree import Component
+from account_origin import stage as stage_account_origin
 from receipts import ROOT, clients, desktop_classpath, jvm, renderer, require_host
 from runtime_media import qualify
 import account_store_linux
@@ -44,6 +45,7 @@ def prepare(arguments, work):
     for name in ("syncwatch_playback.so", "syncwatch_playback_jni.so"):
         shutil.copy2(arguments.bridge / name, application / name)
     shutil.copy2(ROOT / "LICENSE", application / "LICENSE")
+    stage_account_origin(application, arguments.account_service_origin)
     account_store_linux.build(application / "syncwatch-account-store", arguments.renderer, arguments.cc)
     options = ["--enable-native-access=ALL-UNNAMED", "-Dskiko.library.path=Renderer/runtime",
                "-cp", "application.jar:" + ":".join(relative), "syncwatch.MainKt"]

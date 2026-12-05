@@ -21,9 +21,10 @@ internal sealed class AccountController
     private Task work = Task.CompletedTask, refresh = Task.CompletedTask;
     private Task closing = Task.CompletedTask;
     private long generation;
-    public AccountController(string? directory = null)
+    public AccountController(string? directory = null, string deploymentOrigin = "")
     {
         store = directory is null ? null : new(directory); memoryOnly = store is null;
+        Presentation.Service = deploymentOrigin;
         if (!memoryOnly) { Presentation.State = "working"; Presentation.Status = "accountRestoring"; Presentation.StorageNotice = "accountWillRemember"; }
     }
     public void Restore(bool retry = false)

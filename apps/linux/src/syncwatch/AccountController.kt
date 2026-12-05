@@ -7,10 +7,11 @@ import syncwatch.design.LibraryPresentation
 import syncwatch.room.*
 
 /** Window-owned account work; no account failure changes movie or synchronization state. */
-internal class AccountController(private val scope: CoroutineScope, private val store: AccountSessionStore? = null) {
+internal class AccountController(private val scope: CoroutineScope, private val store: AccountSessionStore? = null,
+    deploymentOrigin: String = "") {
     var roomAuthority by mutableStateOf<RoomAccountAuthority?>(null)
         private set
-    var presentation by mutableStateOf(AccountPresentation()); private set
+    var presentation by mutableStateOf(AccountPresentation(service = deploymentOrigin)); private set
     private var saved: AccountSavedSession? = null
     private var memoryOnly = store == null
     private var memoryNotice = "accountMemoryOnly"

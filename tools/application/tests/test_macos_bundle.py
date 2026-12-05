@@ -27,7 +27,8 @@ class MacOSBundleTests(unittest.TestCase):
             for path in (media, helper):
                 path.mkdir()
                 (path / "license.txt").write_bytes(b"original fixture contents")
-            components = macos.prepare(SimpleNamespace(application=binary, media_package=media, helper_package=helper),
+            components = macos.prepare(SimpleNamespace(application=binary, media_package=media, helper_package=helper,
+                                                       account_service_origin="https://accounts.example.test"),
                                        root / "work")
             output = root / "candidate"
             assemble(output, components, platform="macos-arm64", source_commit="a" * 40)
@@ -38,3 +39,5 @@ class MacOSBundleTests(unittest.TestCase):
                                  (original / "license.txt").read_bytes())
             self.assertEqual((bundle / "Contents/Resources/LICENSE").read_bytes(),
                              (macos.ROOT / "LICENSE").read_bytes())
+            self.assertEqual((bundle / "Contents/Resources/AccountServiceOrigin.txt").read_bytes(),
+                             b"https://accounts.example.test\n")

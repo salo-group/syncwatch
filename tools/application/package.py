@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 
 from candidate_tree import assemble
+from account_origin import validate as validate_account_origin
 from receipts import helper, media, require_host, source_inputs
 
 
@@ -17,7 +18,12 @@ def main():
     for name in ("bridge", "dotnet", "jvm", "desktop-sdk", "renderer", "linux-clients", "runtime-build-media"):
         parser.add_argument("--" + name, type=Path)
     parser.add_argument("--cc", default="cc")
+    parser.add_argument("--account-service-origin", help="HTTPS origin to offer for Google sign-in")
     arguments = parser.parse_args()
+    try:
+        validate_account_origin(arguments.account_service_origin)
+    except ValueError:
+        parser.error("--account-service-origin must contain only an HTTPS service origin")
     require_host(arguments.target)
     required = {"macos-arm64": (), "windows-x64": ("bridge", "dotnet"),
                 "linux-x64": ("bridge", "jvm", "desktop_sdk", "renderer", "linux_clients")}[arguments.target]

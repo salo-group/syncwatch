@@ -168,7 +168,8 @@ import SyncWatchLibrary
             stateURL = AppearancePreferences.defaultURL
         }
         let preferences = AppearancePreferences(store: FileLocalStateStore(url: stateURL))
-        let account = AccountController(directory: stateURL.deletingLastPathComponent())
+        let account = AccountController(
+            directory: stateURL.deletingLastPathComponent(), deploymentOrigin: AccountDeployment.bundledOrigin)
         _account = StateObject(wrappedValue: account)
         _preferences = StateObject(wrappedValue: preferences)
         let room = RoomController(accountSource: { [weak account] in account?.roomAuthority })

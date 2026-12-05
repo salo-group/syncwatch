@@ -6,6 +6,7 @@ import kotlinx.coroutines.*
 import syncwatch.room.*
 
 internal suspend fun accountRoomControllerChecks(scope: CoroutineScope) {
+    checkDeploymentOrigin(scope)
     val path = System.getenv("SYNCWATCH_ROOM_ACCOUNT_APP_FIXTURE") ?: run {
         println("SKIP account room application: no owned service fixture"); return
     }
@@ -59,6 +60,28 @@ internal suspend fun accountRoomControllerChecks(scope: CoroutineScope) {
         withContext(NonCancellable) {
             peer.close(); host.close(); guestAuthority.close(); ownerAuthority.close(); guestClient.close(); ownerClient.close()
         }
+    }
+}
+private fun checkDeploymentOrigin(scope: CoroutineScope) {
+    val directory = Files.createTempDirectory("syncwatch-account-origin-")
+    val path = directory.resolve("AccountServiceOrigin.txt")
+    try {
+        val valid = "https://accounts.example.test:8443"
+        check(AccountDeployment.read(directory).isEmpty())
+        for (rejected in listOf("http://127.0.0.1:8788\n", "https://user@accounts.example.test\n",
+            "https://accounts.example.test/auth\n", "a".repeat(260) + "\n")) {
+            Files.writeString(path, rejected)
+            check(AccountDeployment.read(directory).isEmpty())
+        }
+        Files.writeString(path, valid + "\n")
+        val account = AccountController(scope, deploymentOrigin = AccountDeployment.read(directory))
+        check(account.presentation.service == valid)
+        check(account.presentation.context.values["can.accountSignIn"] == "true")
+        check(account.presentation.state == "signedOut" && account.roomAuthority == null)
+        println("SYNCWATCH_ACCOUNT_DEPLOYMENT_ORIGIN_OK")
+    } finally {
+        Files.deleteIfExists(path)
+        Files.delete(directory)
     }
 }
 private suspend fun roomSettles(condition: () -> Boolean) = withTimeout(20_000) { while (!condition()) delay(20) }
