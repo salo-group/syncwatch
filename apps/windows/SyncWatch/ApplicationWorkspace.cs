@@ -26,7 +26,7 @@ internal sealed class ApplicationWorkspace : UserControl
     {
         this.owner = owner; this.application = application;
         preferences = application.Preferences!;
-        account = new AccountController(Path.GetDirectoryName(application.StatePath)!);
+        account = new AccountController(Path.GetDirectoryName(application.StatePath)!, AccountDeployment.Read());
         room = new RoomController(accountSource: () => account.RoomAuthority);
         meet = new MeetController(room);
         catalog = new LibraryController(new Library.FileLibraryAccessStore(

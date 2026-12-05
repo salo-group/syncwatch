@@ -5,6 +5,7 @@ import shutil
 import subprocess
 
 from candidate_tree import Component, inventory
+from account_origin import stage as stage_account_origin
 from receipts import ROOT, require_host
 
 
@@ -26,6 +27,7 @@ def prepare(arguments, work):
     shutil.copy2(binary, executable)
     (contents / "Info.plist").write_bytes(plistlib.dumps(info))
     shutil.copy2(ROOT / "LICENSE", resources / "LICENSE")
+    stage_account_origin(resources, arguments.account_service_origin)
 
     # These runtime trees include original sources and notices. Seal them as
     # resources so codesign does not interpret the data as nested code.

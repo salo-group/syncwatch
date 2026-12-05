@@ -32,6 +32,13 @@ Development does not require buying a domain first. Remote acceptance needs deli
 
 ## Desktop workflow
 
+When preparing a configured package, pass its account service HTTPS origin
+to `tools/application/package.py --account-service-origin`. Do not pass an
+OAuth secret, account data, or a callback path. On a clean profile,
+SyncWatch offers the packaged address without starting sign-in. An absent
+profile keeps the manual development setup. This input does not qualify the
+deployment, enable public accounts, or include an owned Meet host.
+
 Sign in through **Google account** using the configured account service. Open the browser explicitly, finish Google sign-in there, and enter the SyncWatch confirmation code only in the initiating desktop client. Check the verified profile before confirming the account. SyncWatch saves its own session in the device's secure storage; Google browser cookies remain separate.
 
 Create or join an authenticated room, then choose **Open call** in Library or Player. The organizer selects **Allow SyncWatch to create calls**, completes the separate browser permission request with the same Google account, verifies its new SyncWatch confirmation code and confirms **Allow calls for this account**. Guests do not grant organizer access. An expired request cannot be confirmed; start a fresh request through the same Allow action. Room membership and movie playback remain available.

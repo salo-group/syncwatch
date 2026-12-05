@@ -13,7 +13,8 @@ internal class ApplicationSession(media: MediaConfiguration, display: X11Display
     val preferences = AppearancePreferences(FileLocalStateStore(statePath))
     val library = LibraryController(FileLibraryAccessStore(statePath.resolveSibling("library-access.json")), work,
         preferences.state.selectedMediaId, LibraryMetadataReader(media))
-    val account = AccountController(work, syncwatch.room.AccountSessionStore(statePath.toAbsolutePath().parent, accountHelper))
+    val account = AccountController(work, syncwatch.room.AccountSessionStore(statePath.toAbsolutePath().parent, accountHelper),
+        AccountDeployment.bundledOrigin())
     val room = RoomController(work, accountSource = { account.roomAuthority })
     val meet = MeetController(work, room)
     val watch = WatchSessionCoordinator(preferences, media, display, work)

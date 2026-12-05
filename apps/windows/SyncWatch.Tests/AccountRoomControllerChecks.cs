@@ -9,6 +9,7 @@ internal static class AccountRoomControllerChecks
 {
     internal static async Task RunAsync()
     {
+        CheckDeploymentOrigin();
         string? path = Environment.GetEnvironmentVariable("SYNCWATCH_ROOM_ACCOUNT_APP_FIXTURE");
         if (path is null) { Console.WriteLine("SKIP account room application: no owned service fixture"); return; }
         using var fixture = JsonDocument.Parse(await File.ReadAllBytesAsync(path));
@@ -74,6 +75,29 @@ internal static class AccountRoomControllerChecks
             Console.WriteLine("SYNCWATCH_ACCOUNT_ROOM_APPLICATION_OK");
         }
         finally { await peer.CloseAsync(); await host.CloseAsync(); }
+    }
+    private static void CheckDeploymentOrigin()
+    {
+        string directory = Directory.CreateTempSubdirectory("syncwatch-account-origin-").FullName;
+        try
+        {
+            string path = Path.Combine(directory, "AccountServiceOrigin.txt");
+            string valid = "https://accounts.example.test:8443";
+            Require(AccountDeployment.Read(directory) == "");
+            foreach (string rejected in new[] { "http://127.0.0.1:8788\n", "https://user@accounts.example.test\n",
+                "https://accounts.example.test/auth\n", new string('a', 260) + "\n" })
+            {
+                File.WriteAllText(path, rejected);
+                Require(AccountDeployment.Read(directory) == "");
+            }
+            File.WriteAllText(path, valid + "\n");
+            var account = new AccountController(deploymentOrigin: AccountDeployment.Read(directory));
+            Require(account.Presentation.Service == valid);
+            Require(account.Presentation.Context.Values["can.accountSignIn"] == "true");
+            Require(account.Presentation.State == "signedOut" && account.RoomAuthority is null);
+            Console.WriteLine("SYNCWATCH_ACCOUNT_DEPLOYMENT_ORIGIN_OK");
+        }
+        finally { Directory.Delete(directory, recursive: true); }
     }
     private static void Require(bool value) { if (!value) throw new Exception("Account room application invariant"); }
     private static async Task Settles(Func<bool> condition)

@@ -21,9 +21,10 @@ import SyncWatchRoom
     private var work: Task<Void, Never>?
     private var refreshWork: Task<Void, Never>?
     private var generation = UUID()
-    init(directory: URL? = nil) {
+    init(directory: URL? = nil, deploymentOrigin: String = "") {
         store = directory.map { AccountSessionStore(directory: $0) }
         memoryOnly = directory == nil
+        presentation.service = deploymentOrigin
         if !memoryOnly {
             presentation.state = "working"
             presentation.status = "accountRestoring"
